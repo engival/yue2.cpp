@@ -30,3 +30,12 @@ struct VaeParams
 
 VaeParams parse_vae_args(const char * argv0, int argc, char ** argv);
 int       run_vae(const VaeParams & p);
+
+// What a VAE GGUF is, from its metadata alone: the Ruach Studio YuE2-VAE-RS x3
+// layout ("yue2-vae.*" keys) is float32 only and outputs 1920*T samples (no -64).
+struct VaeModelInfo
+{
+	bool ruach       = false;
+	int  halo_frames = 16;
+};
+VaeModelInfo vae_model_info(const std::string & path);

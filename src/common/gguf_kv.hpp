@@ -32,6 +32,16 @@ inline float kv_f32(gguf_context * gc, const char * key, float fallback)
 	return gguf_get_val_f32(gc, id);
 }
 
+inline bool kv_bool(gguf_context * gc, const char * key, bool fallback)
+{
+	const int64_t id = gguf_find_key(gc, key);
+	if (id < 0 || gguf_get_kv_type(gc, id) != GGUF_TYPE_BOOL)
+	{
+		return fallback;
+	}
+	return gguf_get_val_bool(gc, id);
+}
+
 inline std::string kv_str(gguf_context * gc, const char * key)
 {
 	const int64_t id = gguf_find_key(gc, key);

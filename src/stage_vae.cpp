@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,12 @@ struct Config
 	int downsampling_ratio = 1920;
 	int core_frames        = 1024;
 	int halo_frames        = 16;
+	// Ruach Studio's YuE2-VAE-RS x3 layout ("yue2-vae.*" keys): residual units
+	// at the latent rate before the blocks, extra units per block, and the
+	// ConvTranspose1d output_padding = stride % 2 m-a-p's decoder leaves out.
+	int  pre_units      = 0;
+	int  extra_units    = 0;
+	bool output_padding = false;
 };
 
 struct Model
@@ -89,6 +96,245 @@ static bool ends_with(const std::string & s, const char * suf)
 	return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+// Ruach Studio's YuE2-VAE-RS x3 GGUF speaks the same architecture name and
+// graph family under its own "yue2-vae.*" keys (hyphen to the end of yue2-vae).
+static bool is_ruach_gguf(gguf_context * gc)
+{
+	return gguf_find_key(gc, "yue2-vae.latent_channels") >= 0
+	    || gguf_find_key(gc, "yue2-vae.upsampling_ratios") >= 0;
+}
+
+// One GGUF tensor as F32, widening F16 (the file types the loader accepts).
+static void read_gguf_tensor_f32(FILE * f, gguf_context * gc, size_t data_offset, const char * path,
+	const char * name, std::vector<float> & out)
+{
+	const int64_t idx = gguf_find_tensor(gc, name);
+	if (idx < 0)
+	{
+		die("'%s' has no tensor '%s'", path, name);
+	}
+	const int64_t * ne    = gguf_get_tensor_ne(gc, idx);
+	const int64_t   nelem = ne[0] * ne[1] * ne[2] * ne[3];
+	const ggml_type type  = gguf_get_tensor_type(gc, idx);
+	const size_t    nbytes = gguf_get_tensor_size(gc, idx);
+	std::vector<uint8_t> raw(nbytes);
+	if (!file_seek64(f, data_offset + gguf_get_tensor_offset(gc, idx)) ||
+	    fread(raw.data(), 1, nbytes, f) != nbytes)
+	{
+		die("truncated tensor data for '%s'", name);
+	}
+	out.resize((size_t) nelem);
+	if (type == GGML_TYPE_F32)
+	{
+		memcpy(out.data(), raw.data(), (size_t) nelem * sizeof(float));
+	} else if (type == GGML_TYPE_F16) {
+		ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out.data(), nelem);
+	} else {
+		die("tensor '%s' has unsupported type %s", name, ggml_type_name(type));
+	}
+}
+
+// torch._weight_norm(v, g, 0) folded: row r of the flat [rows, m] data is
+// g[r] * v[r] / ||v[r]|| (double accumulation, narrowed once).
+static void fold_weight_norm_ruach(const std::vector<float> & g, const std::vector<float> & v,
+	size_t rows, std::vector<float> & out)
+{
+	const size_t m = v.size() / rows;
+	out.resize(v.size());
+	for (size_t r = 0; r < rows; r++)
+	{
+		const float * vr = v.data() + r * m;
+		double        sq = 0.0;
+		for (size_t i = 0; i < m; i++)
+		{
+			sq += (double) vr[i] * (double) vr[i];
+		}
+		const double norm = std::sqrt(sq);
+		for (size_t i = 0; i < m; i++)
+		{
+			out[r * m + i] = (float) ((double) g[r] * (double) vr[i] / norm);
+		}
+	}
+}
+
+// Ruach Studio's YuE2-VAE-RS x3 GGUF (goldhub/YuE2-VAE-RS-x3): module names
+// differ from m-a-p's (decoder.conv1, decoder.pre.N, decoder.block.N /
+// res_unitJ / snake1 / conv_t1, decoder.conv2), the weight norm is raw
+// (weight_g / weight_v) and SnakeBeta alpha/beta are log-scale. Translate
+// everything here to the canonical decoder.layers.* names the graph reads.
+static void load_ruach_tensors(const char * path, gguf_context * gc, FILE * f, size_t data_offset,
+	ggml_backend_t backend, Model & model)
+{
+	const Config & c     = model.cfg;
+	const int      depth = (int) c.strides.size();
+	const int      units = 3 + c.extra_units;
+
+	enum PlainKind { COPY, SNAKE_ALPHA, SNAKE_BETA };
+	struct Fold  { std::string name, src_v, src_g; int stride; };
+	struct Plain { std::string name, src; PlainKind kind; };
+	std::vector<Fold>  folds;
+	std::vector<Plain> plains;
+
+	const auto add_snake = [&](const std::string & src, const std::string & dst)
+	{
+		plains.push_back({ dst + ".alpha", src + ".alpha", SNAKE_ALPHA });
+		plains.push_back({ dst + ".beta",  src + ".beta",  SNAKE_BETA });
+	};
+	const auto add_conv = [&](const std::string & src, const std::string & dst, int stride, bool bias)
+	{
+		folds.push_back({ dst + ".weight", src + ".weight_v", src + ".weight_g", stride });
+		if (bias)
+		{
+			plains.push_back({ dst + ".bias", src + ".bias", COPY });
+		}
+	};
+	const auto add_unit = [&](const std::string & src, const std::string & dst)
+	{
+		add_snake(src + ".snake1", dst + ".layers.0");
+		add_conv (src + ".conv1",  dst + ".layers.1", 0, true);
+		add_snake(src + ".snake2", dst + ".layers.2");
+		add_conv (src + ".conv2",  dst + ".layers.3", 0, true);
+	};
+
+	add_conv("decoder.conv1", "decoder.layers.0", 0, true);
+	for (int p = 0; p < c.pre_units; p++)
+	{
+		add_unit("decoder.pre." + std::to_string(p), "decoder.pre." + std::to_string(p));
+	}
+	for (int b = 0; b < depth; b++)
+	{
+		const std::string src = "decoder.block." + std::to_string(b);
+		const std::string dst = "decoder.layers." + std::to_string(b + 1);
+		add_snake(src + ".snake1", dst + ".layers.0");
+		add_conv (src + ".conv_t1", dst + ".layers.1", c.strides[depth - 1 - b], true);
+		for (int j = 1; j <= units; j++)
+		{
+			add_unit(src + ".res_unit" + std::to_string(j), dst + ".layers." + std::to_string(j + 1));
+		}
+	}
+	add_snake("decoder.snake1", "decoder.layers." + std::to_string(depth + 1));
+	add_conv ("decoder.conv2", "decoder.layers." + std::to_string(depth + 2), 0, false);
+
+	// Every tensor in the file must be one this layout expects.
+	std::set<std::string> used;
+	for (const Fold & t : folds)
+	{
+		used.insert(t.src_v);
+		used.insert(t.src_g);
+	}
+	for (const Plain & t : plains)
+	{
+		used.insert(t.src);
+	}
+	for (int64_t i = 0; i < gguf_get_n_tensors(gc); i++)
+	{
+		const char * name = gguf_get_tensor_name(gc, i);
+		if (used.count(name) == 0)
+		{
+			die("%s: unexpected tensor '%s' — not the YuE2-VAE-RS x3 layout", path, name);
+		}
+	}
+
+	for (const Plain & t : plains)
+	{
+		const int64_t idx = gguf_find_tensor(gc, t.src.c_str());
+		if (idx < 0)
+		{
+			die("%s: missing tensor '%s'", path, t.src.c_str());
+		}
+		ggml_tensor * g = ggml_new_tensor_1d(model.wctx, GGML_TYPE_F32, gguf_get_tensor_ne(gc, idx)[0]);
+		ggml_set_name(g, t.name.c_str());
+		model.tensors[t.name] = g;
+	}
+	for (const Fold & t : folds)
+	{
+		const int64_t idx_v = gguf_find_tensor(gc, t.src_v.c_str());
+		const int64_t idx_g = gguf_find_tensor(gc, t.src_g.c_str());
+		if (idx_v < 0 || idx_g < 0)
+		{
+			die("%s: missing tensor '%s'", path, (idx_v < 0 ? t.src_v : t.src_g).c_str());
+		}
+		const int64_t * ne = gguf_get_tensor_ne(gc, idx_v);
+		const int64_t * ng = gguf_get_tensor_ne(gc, idx_g);
+		// weight_g is [1, 1, rows] in GGUF order (a [rows, 1, 1] torch tensor);
+		// rows is ne[2] for both Conv1d ([K, Cin, Cout]) and ConvTranspose1d
+		// ([2s, Cout, Cin]).
+		if (ne[3] != 1 || ng[0] != 1 || ng[1] != 1 || ng[3] != 1 || ng[2] != ne[2])
+		{
+			die("%s: '%s' / '%s' is not a weight-norm pair", path, t.src_g.c_str(), t.src_v.c_str());
+		}
+		// ConvTranspose1d weights become a kernel-2 Conv1d weight [2, Cin,
+		// s * Cout] (see Builder::conv_transpose1d).
+		if (t.stride > 0 && ne[0] != 2 * t.stride)
+		{
+			die("'%s': kernel %lld, expected 2 * stride = %d", t.src_v.c_str(), (long long) ne[0], 2 * t.stride);
+		}
+		ggml_tensor * g = t.stride > 0
+			? ggml_new_tensor_3d(model.wctx, GGML_TYPE_F32, 2, ne[2], t.stride * ne[1])
+			: ggml_new_tensor_3d(model.wctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+		ggml_set_name(g, t.name.c_str());
+		model.tensors[t.name] = g;
+	}
+
+	model.wbuf = ggml_backend_alloc_ctx_tensors(model.wctx, backend);
+	if (model.wbuf == nullptr)
+	{
+		die("failed to allocate weight buffer");
+	}
+
+	std::vector<float> g, v, w, y;
+	for (const Plain & t : plains)
+	{
+		read_gguf_tensor_f32(f, gc, data_offset, path, t.src.c_str(), y);
+		if (t.kind == SNAKE_ALPHA)
+		{
+			for (float & x : y)
+			{
+				x = (float) std::exp((double) x);
+			}
+		} else if (t.kind == SNAKE_BETA) {
+			// beta is log-scale; the graph multiplies by 1 / (beta + 1e-9)
+			for (float & x : y)
+			{
+				x = 1.0f / ((float) std::exp((double) x) + 1e-9f);
+			}
+		}
+		ggml_backend_tensor_set(model.tensors[t.name], y.data(), 0, y.size() * sizeof(float));
+	}
+	for (const Fold & t : folds)
+	{
+		read_gguf_tensor_f32(f, gc, data_offset, path, t.src_g.c_str(), g);
+		read_gguf_tensor_f32(f, gc, data_offset, path, t.src_v.c_str(), v);
+		fold_weight_norm_ruach(g, v, g.size(), w);
+		if (t.stride > 0)
+		{
+			const int64_t * ne = gguf_get_tensor_ne(gc, gguf_find_tensor(gc, t.src_v.c_str()));
+			const int64_t   k_n = ne[0], cout = ne[1], cin = ne[2];
+			const int64_t   s   = t.stride;
+			// Output block t (s samples) of the transposed conv is x[t] * w[0:s] +
+			// x[t - 1] * w[s:2s]: tap kk = 1 reads x[t], tap kk = 0 reads x[t - 1].
+			std::vector<float> re(w.size());
+			for (int64_t co = 0; co < cout; co++)
+			{
+				for (int64_t j = 0; j < s; j++)
+				{
+					for (int64_t ci = 0; ci < cin; ci++)
+					{
+						for (int64_t kk = 0; kk < 2; kk++)
+						{
+							re[(size_t) (kk + 2 * (ci + cin * (j + s * co)))] =
+								w[(size_t) (j + s * (1 - kk) + k_n * (co + cout * ci))];
+						}
+					}
+				}
+			}
+			ggml_backend_tensor_set(model.tensors[t.name], re.data(), 0, re.size() * sizeof(float));
+		} else {
+			ggml_backend_tensor_set(model.tensors[t.name], w.data(), 0, w.size() * sizeof(float));
+		}
+	}
+}
+
 static void load_model(const char * path, ggml_backend_t backend, Model & model)
 {
 	gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
@@ -105,15 +351,45 @@ static void load_model(const char * path, ggml_backend_t backend, Model & model)
 	}
 
 	Config & c = model.cfg;
-	c.channels           = kv_i32(gc, "yue2vae.channels",           c.channels);
-	c.c_mults            = kv_i32_array(gc, "yue2vae.c_mults",      c.c_mults);
-	c.strides            = kv_i32_array(gc, "yue2vae.strides",      c.strides);
-	c.latent_dim         = kv_i32(gc, "yue2vae.latent_dim",         c.latent_dim);
-	c.out_channels       = kv_i32(gc, "yue2vae.out_channels",       c.out_channels);
-	c.sample_rate        = kv_i32(gc, "yue2vae.sample_rate",        c.sample_rate);
-	c.downsampling_ratio = kv_i32(gc, "yue2vae.downsampling_ratio", c.downsampling_ratio);
-	c.core_frames        = kv_i32(gc, "yue2vae.decode_core_frames", c.core_frames);
-	c.halo_frames        = kv_i32(gc, "yue2vae.decode_halo_frames", c.halo_frames);
+	const bool ruach = is_ruach_gguf(gc);
+	if (ruach)
+	{
+		c.latent_dim     = kv_i32(gc, "yue2-vae.latent_channels", 64);
+		c.sample_rate    = kv_i32(gc, "yue2-vae.sampling_rate", 48000);
+		c.halo_frames    = kv_i32(gc, "yue2-vae.halo_frames", 60);
+		c.pre_units      = kv_i32(gc, "yue2-vae.decoder_pre_units", 0);
+		c.extra_units    = kv_i32(gc, "yue2-vae.decoder_extra_units", 0);
+		c.output_padding = true;
+		if (!kv_bool(gc, "yue2-vae.weights_f32", true))
+		{
+			die("'%s': yue2-vae.weights_f32 is false; this decoder is float32 only", path);
+		}
+		// upsampling_ratios is in execution order (6, 5, 4, 4, 2, 2); c.strides
+		// keeps m-a-p's config order, which the graph walks backwards.
+		std::vector<int> ratios = kv_i32_array(gc, "yue2-vae.upsampling_ratios", {});
+		if (ratios.empty())
+		{
+			die("'%s': no yue2-vae.upsampling_ratios", path);
+		}
+		std::reverse(ratios.begin(), ratios.end());
+		c.strides             = ratios;
+		c.downsampling_ratio  = 1;
+		for (int s : c.strides)
+		{
+			c.downsampling_ratio *= s;
+		}
+		c.channels = c.latent_dim;
+	} else {
+		c.channels           = kv_i32(gc, "yue2vae.channels",           c.channels);
+		c.c_mults            = kv_i32_array(gc, "yue2vae.c_mults",      c.c_mults);
+		c.strides            = kv_i32_array(gc, "yue2vae.strides",      c.strides);
+		c.latent_dim         = kv_i32(gc, "yue2vae.latent_dim",         c.latent_dim);
+		c.out_channels       = kv_i32(gc, "yue2vae.out_channels",       c.out_channels);
+		c.sample_rate        = kv_i32(gc, "yue2vae.sample_rate",        c.sample_rate);
+		c.downsampling_ratio = kv_i32(gc, "yue2vae.downsampling_ratio", c.downsampling_ratio);
+		c.core_frames        = kv_i32(gc, "yue2vae.decode_core_frames", c.core_frames);
+		c.halo_frames        = kv_i32(gc, "yue2vae.decode_halo_frames", c.halo_frames);
+	}
 
 	int ratio = 1;
 	for (int s : c.strides)
@@ -137,6 +413,21 @@ static void load_model(const char * path, ggml_backend_t backend, Model & model)
 		/*.no_alloc   =*/ true,
 	};
 	model.wctx = ggml_init(ip);
+
+	FILE * f = fopen(path, "rb");
+	if (f == nullptr)
+	{
+		die("cannot reopen GGUF '%s'", path);
+	}
+	const size_t data_offset = gguf_get_data_offset(gc);
+
+	if (ruach)
+	{
+		load_ruach_tensors(path, gc, f, data_offset, backend, model);
+		fclose(f);
+		gguf_free(gc);
+		return;
+	}
 
 	// Each decoder block's ConvTranspose1d weight ([2s, Cout, Cin] in ggml order)
 	// is rearranged at load into a kernel-2 Conv1d weight [2, Cin, s * Cout]; see
@@ -176,13 +467,6 @@ static void load_model(const char * path, ggml_backend_t backend, Model & model)
 	{
 		die("failed to allocate weight buffer");
 	}
-
-	FILE * f = fopen(path, "rb");
-	if (f == nullptr)
-	{
-		die("cannot reopen GGUF '%s'", path);
-	}
-	const size_t data_offset = gguf_get_data_offset(gc);
 
 	std::vector<uint8_t> raw;
 	std::vector<float>   conv;
@@ -234,8 +518,8 @@ static void load_model(const char * path, ggml_backend_t backend, Model & model)
 		if (tr != transposed.end())
 		{
 			const int64_t * ne  = gguf_get_tensor_ne(gc, i);
-			const int64_t   s   = tr->second;
 			const int64_t   k_n = ne[0], cout = ne[1], cin = ne[2];
+			const int64_t   s   = tr->second;
 			std::vector<float> re((size_t) nelem);
 			for (int64_t co = 0; co < cout; co++)
 			{
@@ -304,14 +588,14 @@ struct Builder
 		return r;
 	}
 
-	// torch ConvTranspose1d(stride=s, kernel=2s, padding=p), as a kernel-2 Conv1d
-	// with s * Cout outputs over x padded by one frame each side (weight
-	// rearranged at load). The mul_mat gives [L + 1, s, Cout] — s output samples
-	// per block — so permute the s phases into time, then crop p samples off
-	// each end. Same math as
+	// torch ConvTranspose1d(stride=s, kernel=2s, padding=p, output_padding=op),
+	// as a kernel-2 Conv1d with s * Cout outputs over x padded by one frame each
+	// side (weight rearranged at load). The mul_mat gives [L + 1, s, Cout] — s
+	// output samples per block — so permute the s phases into time, then crop p
+	// samples off each end (and keep op extra at the tail). Same math as
 	// ggml_conv_transpose_1d, but on im2col + mul_mat — ggml-vulkan's
 	// conv_transpose_1d kernel was 82% of the decode on the Arc.
-	ggml_tensor * conv_transpose1d(ggml_tensor * x, const std::string & prefix, int stride, int pad)
+	ggml_tensor * conv_transpose1d(ggml_tensor * x, const std::string & prefix, int stride, int pad, int out_pad)
 	{
 		ggml_tensor * w = model->get(prefix + ".weight");   // [2, Cin, s * Cout]
 		ggml_tensor * im2col = ggml_im2col(ctx, w, x, 1, 0, 1, 0, 1, 0, false, im2col_type);
@@ -321,9 +605,9 @@ struct Builder
 		const int64_t blocks = im2col->ne[1];
 		r = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, r, blocks, stride, w->ne[2] / stride), 1, 0, 2, 3));
 		r = ggml_reshape_2d(ctx, r, stride * blocks, r->ne[2]);
-		if (pad > 0)
+		if (pad > 0 || out_pad > 0)
 		{
-			const int64_t len = r->ne[0] - 2 * pad;
+			const int64_t len = r->ne[0] - 2 * pad + out_pad;
 			GGML_ASSERT(len > 0);
 			r = ggml_cont(ctx, ggml_view_2d(ctx, r, len, r->ne[1], r->nb[1], (size_t) pad * r->nb[0]));
 		}
@@ -356,14 +640,16 @@ struct Builder
 		return ggml_add(ctx, x, h);
 	}
 
-	ggml_tensor * decoder_block(ggml_tensor * x, const std::string & prefix, int stride)
+	ggml_tensor * decoder_block(ggml_tensor * x, const std::string & prefix, int stride, int n_units, int out_pad)
 	{
+		static const int dilations[] = { 1, 3, 9 };
 		const int pad = (stride + 1) / 2;   // ceil(stride / 2)
 		x = snake(x, prefix + ".layers.0");
-		x = conv_transpose1d(x, prefix + ".layers.1", stride, pad);
-		x = residual_unit(x, prefix + ".layers.2", 1);
-		x = residual_unit(x, prefix + ".layers.3", 3);
-		x = residual_unit(x, prefix + ".layers.4", 9);
+		x = conv_transpose1d(x, prefix + ".layers.1", stride, pad, out_pad);
+		for (int j = 0; j < n_units; j++)
+		{
+			x = residual_unit(x, prefix + ".layers." + std::to_string(2 + j), dilations[j % 3]);
+		}
 		return x;
 	}
 };
@@ -400,11 +686,19 @@ static void build_graph(const Model & model, int64_t frames, ggml_type im2col_ty
 
 	ggml_tensor * x = b.conv1d(g.input, "decoder.layers.0", 3, 1);
 
+	// Ruach's x3 decoder adds residual units at the latent rate before the blocks.
+	static const int dilations[] = { 1, 3, 9 };
+	for (int p = 0; p < c.pre_units; p++)
+	{
+		x = b.residual_unit(x, "decoder.pre." + std::to_string(p), dilations[p % 3]);
+	}
+
 	const int depth = (int) c.strides.size();   // 6 decoder blocks
 	for (int i = 0; i < depth; i++)
 	{
 		const int stride = c.strides[depth - 1 - i];
-		x = b.decoder_block(x, "decoder.layers." + std::to_string(i + 1), stride);
+		const int out_pad = c.output_padding ? stride % 2 : 0;
+		x = b.decoder_block(x, "decoder.layers." + std::to_string(i + 1), stride, 3 + c.extra_units, out_pad);
 	}
 
 	x = b.snake(x, "decoder.layers." + std::to_string(depth + 1));
@@ -416,9 +710,21 @@ static void build_graph(const Model & model, int64_t frames, ggml_type im2col_ty
 	ggml_build_forward_expand(g.gf, x);
 }
 
+// Per block, torch's ConvTranspose1d output length is stride * L + out_pad -
+// (stride % 2): an odd stride loses one sample to ceil(stride / 2) padding with
+// no output_padding (m-a-p's 1920*T - 64) and keeps it when output_padding = 1
+// (Ruach's x3, 1920*T). The conv1d layers preserve length.
 static int64_t output_length(const Config & c, int64_t frames)
 {
-	return (int64_t) c.downsampling_ratio * frames - 64;
+	int64_t len = frames;
+	const int depth = (int) c.strides.size();
+	for (int i = 0; i < depth; i++)
+	{
+		const int stride = c.strides[depth - 1 - i];
+		const int out_pad = c.output_padding ? stride % 2 : 0;
+		len = (int64_t) stride * len - (stride % 2) + out_pad;
+	}
+	return len;
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +779,7 @@ struct Runner
 	}
 
 	// latent: [frames, latent_dim] in ggml layout (time fastest).
-	// out:    [1920*frames - 64, out_channels], channel-major.
+	// out:    [output_length(cfg, frames), out_channels], channel-major.
 	void decode(const float * latent, int64_t frames, std::vector<float> & out, int64_t * us_compute)
 	{
 		Graph g;
@@ -656,6 +962,20 @@ int run_vae(const VaeParams & p)
 	printf("load:    %.3f s (%zu tensors, %.1f MiB)\n",
 	       (now_us() - t0) / 1e6, model.tensors.size(),
 	       ggml_backend_buffer_get_size(model.wbuf) / 1024.0 / 1024.0);
+	if (model.cfg.output_padding)
+	{
+		// YuE2-VAE-RS x3: float32 only (its weights and the exact-F32 Vulkan
+		// pipelines; fp16 matmul staging costs ~40 dB above 4 kHz). The
+		// standalone `yue2 vae` defaults are already exact; refuse opt-ins.
+		if (p.im2col_type == GGML_TYPE_F16)
+		{
+			die("--im2col f16: the YuE2-VAE-RS x3 decoder is float32 only");
+		}
+		if (p.device == "vulkan" && p.vk_f16_matmul)
+		{
+			die("--vk-f16-matmul: the YuE2-VAE-RS x3 decoder is float32 only");
+		}
+	}
 
 	// latent ----------------------------------------------------------------
 	npy::Array in;
@@ -734,7 +1054,15 @@ int run_vae(const VaeParams & p)
 		printf("decode:  untiled, %lld frames, %.3f s\n", (long long) frames, us / 1e6);
 	} else {
 		const int64_t core  = p.core_frames;
-		const int64_t halo  = p.halo_frames;
+		int64_t       halo  = p.halo_frames;
+		if (halo < model.cfg.halo_frames)
+		{
+			// The x3 decoder's receptive field is 60 frames each side: 16 would
+			// bring the tile seams back (-27 to -51 dB in Ruach's measurements).
+			printf("halo:    %lld -> %d (the decoder's required context)\n",
+			       (long long) halo, model.cfg.halo_frames);
+			halo = model.cfg.halo_frames;
+		}
 		const int64_t ratio = model.cfg.downsampling_ratio;
 		const int64_t tiles = (frames + core - 1) / core;
 		int64_t index = 0;
@@ -842,4 +1170,21 @@ int run_vae(const VaeParams & p)
 	ggml_backend_buffer_free(model.wbuf);
 	ggml_backend_free(backend);
 	return 0;
+}
+
+VaeModelInfo vae_model_info(const std::string & path)
+{
+	VaeModelInfo info;
+	gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+	gguf_context * gc = gguf_init_from_file(path.c_str(), gp);
+	if (gc == nullptr)
+	{
+		return info;   // run_vae reports the unreadable file with the path
+	}
+	info.ruach       = is_ruach_gguf(gc);
+	info.halo_frames = info.ruach
+		? kv_i32(gc, "yue2-vae.halo_frames", 60)
+		: kv_i32(gc, "yue2vae.decode_halo_frames", 16);
+	gguf_free(gc);
+	return info;
 }

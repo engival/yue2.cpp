@@ -199,3 +199,36 @@ Record wall time per tile and total on Vulkan and on CPU.
   ≤ 200 words, point at STATUS.md for details.
 - Coding style: tabs for indentation; braces on their own line except `} else {`.
 - Don't `git commit`; the coordinator commits.
+
+## 7. Alternate input — Ruach Studio YuE2-VAE-RS x3 GGUF
+
+`yue2 vae` also reads the GGUFs from `goldhub/YuE2-VAE-RS-x3`
+(`YuE2-VAE-RS-x3_v1-F32.gguf`, `_v3.2-F32.gguf`, …), an independently produced
+200.8 M-param decoder trained in the same latent space. It is recognized by its
+metadata keys, and its loader translates it into the §3 graph; §2–§4 stay the
+contract for the converter's own files. Details and verification numbers:
+[src/STATUS_X3.md](src/STATUS_X3.md).
+
+- Metadata: `general.architecture = "yue2-vae"`; keys under `yue2-vae.*` —
+  `latent_channels`, `sampling_rate`, `upsampling_ratios` (`[6,5,4,4,2,2]`, in
+  execution order), `decoder_pre_units` (3), `decoder_extra_units` (3),
+  `halo_frames` (60), `weights_f32`.
+- Tensors: `decoder.conv1`, `decoder.pre.{0..2}.{snake1,conv1,snake2,conv2}`,
+  `decoder.block.{0..5}.snake1`, `.conv_t1`,
+  `.res_unit{1..6}.{snake1,conv1,snake2,conv2}`, `decoder.snake1`,
+  `decoder.conv2` (no bias). Raw `weight_g` / `weight_v` pairs (`weight_g` ne =
+  `[1, 1, rows]`), Snake alpha/beta log-scale — fold and exponentiate at load,
+  as the converter does for §2.
+- Graph additions to §3: `decoder_pre_units` ResidualUnits at the latent rate
+  before the blocks (dilations 1,3,9); `3 + decoder_extra_units` units per
+  block (dilations 1,3,9,1,3,9); `ConvTranspose1d` with
+  `output_padding = stride % 2`. Output length is therefore **1920·T samples**
+  (the stride-5 block keeps the sample m-a-p's decoder drops). Per-block torch
+  length is `stride·L + output_padding − (stride % 2)`.
+- Float32 only: refuse `--im2col f16` and `--vk-f16-matmul`. Tiling raises
+  `--halo-frames` to the metadata `halo_frames` (60). `yue2 song` / `batch`
+  refuse it on Vulkan without `--nar-f32` (the in-process decode uses the NAR's
+  matmul precision).
+- Acceptance: match a torch CPU decode of the same file/window at ≥ 80 dB
+  (measured 123 dB CPU, 117 dB Vulkan exact); the Standard golden must stay
+  unchanged.

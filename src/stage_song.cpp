@@ -326,7 +326,7 @@ json json_template(const TemplateStats & t)
 // config.json, minus the fields that only meant something under torch (see
 // src/STATUS_SINGLE.md for the list of drops).
 void write_config(const std::string & dir, const BatchParams & p, const ArResult & ar,
-	const std::string & draft_sha)
+	const std::string & draft_sha, const VaeModelInfo & vinfo)
 {
 	json gen = json::object();
 	gen["ode_steps"]  = p.steps;
@@ -385,12 +385,12 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	}
 	cfg["vae_decode"]      = "halo_crop";
 	cfg["vae_core_frames"] = 256;
-	cfg["vae_halo_frames"] = 16;
+	cfg["vae_halo_frames"] = std::max(16, vinfo.halo_frames);
 	write_file_or_die(dir + "config.json", dump_py(cfg));
 }
 
 void write_result(const std::string & dir, const ArResult & ar, const std::string & card,
-	int64_t frames, double nar_seconds, double vae_seconds, double e2e_seconds)
+	int64_t audio_samples, double nar_seconds, double vae_seconds, double e2e_seconds)
 {
 	json semantic = json::object();
 	semantic["seconds"]       = ar.semantic.seconds;
@@ -457,7 +457,7 @@ void write_result(const std::string & dir, const ArResult & ar, const std::strin
 		out["template"] = json_template(ar.tpl);
 	}
 	out["sample_rate"]   = SAMPLE_RATE;
-	out["audio_seconds"] = (double) (DOWNSAMPLING * frames - 64) / SAMPLE_RATE;
+	out["audio_seconds"] = (double) audio_samples / SAMPLE_RATE;
 	out["timing"]        = timing;
 	out["batch"]         = batch;
 	out["artifacts"]     = artifacts;
@@ -676,6 +676,20 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	p.nar_model   = resolve_gguf(p.nar_model, "yue2-nar-f16.gguf");
 	p.vae_model   = resolve_gguf(p.vae_model, "yue2-vae-f32.gguf");
 
+	// Ruach Studio's YuE2-VAE-RS x3 decoder is float32 only, and song/batch
+	// decode the VAE in-process at the NAR's Vulkan precision (one device init):
+	// with the default fp16-staged NAR the decode would silently lose its top
+	// end. --nar-f32 switches the whole process to exact F32 (and sets the
+	// Vulkan pipelines above, before the AR initialises the device).
+	const VaeModelInfo vinfo = vae_model_info(p.vae_model);
+	if (vinfo.ruach && p.device == "vulkan" && !p.nar_f32)
+	{
+		die("%s is a float32-only decoder (YuE2-VAE-RS x3) and song/batch decode the VAE "
+		    "in-process at the NAR's Vulkan precision: rerun with --nar-f32, or decode the "
+		    "saved latent separately: yue2 vae -m %s -i ARTIFACTS/latent.npy -o OUT.flac",
+		    p.vae_model.c_str(), p.vae_model.c_str());
+	}
+
 	// The latent always goes to the artifacts directory: the VAE stage reads it
 	// from there, so a job without `artifacts` still needs one and cleans it up.
 	std::vector<bool> temp_dir(jobs.size(), false);
@@ -882,9 +896,10 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 
 		// ---- artifacts -----------------------------------------------------
 
-		const double e2e_seconds = now_seconds() - t_batch0;
-		write_config(dir, p, ar[k], draft_sha);
-		write_result(dir, ar[k], card, frames, nar_seconds, vae_seconds, e2e_seconds);
+		const double  e2e_seconds   = now_seconds() - t_batch0;
+		const int64_t audio_samples = (int64_t) DOWNSAMPLING * frames - (vinfo.ruach ? 0 : 64);
+		write_config(dir, p, ar[k], draft_sha, vinfo);
+		write_result(dir, ar[k], card, audio_samples, nar_seconds, vae_seconds, e2e_seconds);
 
 		printf("%stotal:   abc %.1f s, semantic %.1f s, nar %.1f s, vae %.1f s\n", tag.c_str(),
 		       ar[k].abc.seconds, ar[k].semantic.seconds, nar_seconds, vae_seconds);
@@ -897,7 +912,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 		}
 
 		entry["status"]        = "ok";
-		entry["audio_seconds"] = (double) (DOWNSAMPLING * frames - 64) / SAMPLE_RATE;
+		entry["audio_seconds"] = (double) audio_samples / SAMPLE_RATE;
 		entry["e2e_seconds"]   = e2e_seconds;
 		if (ar[k].is_template)
 		{

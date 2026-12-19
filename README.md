@@ -600,7 +600,8 @@ build/yue2 vae -m yue2-vae-f32.gguf -i DIR/latent.npy -o exact.flac --device vul
 
 `song` and `batch` refuse `--vk-f16-matmul` (and the matching `request.json`
 key) rather than silently downgrading — the error names that command. `--nar-f32` is the one switch that does move the whole process,
-VAE included, onto the exact pipelines.
+VAE included, onto the exact pipelines — and the only way `song` / `batch`
+will run the float32-only YuE2-VAE-RS x3 decoder (see Decode).
 
 The two precisions cost about the same: a 191 s song decodes on the Intel Arc
 B70 in 4.1 s exact vs 3.3 s fp16-staged (65 dB apart). Details, the per-stage
@@ -766,12 +767,26 @@ when the build has it.
 
 `latent.npy` is the `[T, 64]` float32 array the reference pipeline writes with
 `--artifacts` (also accepts `[1, 64, T]`). Output is 48 kHz stereo float WAV,
-`1920·T − 64` samples. `--npy out.npy` dumps the unclamped `[2, samples]` array
+`1920·T − 64` samples (`1920·T` with the x3 decoder below). `--npy out.npy` dumps the unclamped `[2, samples]` array
 for numeric comparison; `--device cpu` is bit-exact with the torch reference
 (tiling included), Vulkan is within ~65–70 dB (see `src/STATUS.md`).
 
 Measured, 164 s song: Vulkan 7900 XTX 7.5 s, Intel Arc B70 15 s, CPU (i9-11900K)
 157 s. torch + MIOpen on the same AMD card: ~194 s.
+
+**Ruach Studio's YuE2-VAE-RS x3 decoder.** The same command reads the
+`YuE2-VAE-RS-x3` GGUFs (`goldhub/YuE2-VAE-RS-x3`, e.g.
+`YuE2-VAE-RS-x3_v3.2-F32.gguf`), an independently produced 200.8 M-param
+decoder for the same latent space; it is recognized by its `yue2-vae.*` GGUF
+keys. It is float32 only (`--im2col f16` and `--vk-f16-matmul` are refused),
+takes `halo_frames = 60` from the file (a smaller `--halo-frames` is raised
+with a printed notice; `--core-frames` can stay 256), and outputs `1920·T`
+samples, not `1920·T − 64`. On Vulkan exact F32 it matches a torch CPU decode
+to 117 dB (CPU 123 dB), and a 155 s song decodes in ~5 s on the 7900 XTX. In
+`song` / `batch` the in-process VAE runs at the NAR's precision, so those
+commands refuse x3 without `--nar-f32`; to keep the NAR fast, render as usual
+and decode the saved latent with `yue2 vae`. Layout and numbers:
+[src/STATUS_X3.md](src/STATUS_X3.md), SPEC.md §7.
 
 ## Generate the symbolic plan + semantic tokens (`yue2-ar`)
 
