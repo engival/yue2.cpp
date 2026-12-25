@@ -835,10 +835,15 @@ NarParams parse_nar_args(const char * argv0, int argc, char ** argv)
 	return p;
 }
 
-int run_nar(const NarParams & p)
+// The device and the weights, everything of a run that does not depend on the song.
+struct NarSession
 {
-	ggml_time_init();
+	ggml_backend_t backend = nullptr;
+	Model          model;
+};
 
+static NarSession * nar_open(const NarParams & p)
+{
 	// backend ---------------------------------------------------------------
 	// Every attention and MLP projection here is a mul_mat, and the ODE
 	// integrates 64 evaluations of a 28-layer transformer, so fp16 operand
@@ -849,13 +854,14 @@ int run_nar(const NarParams & p)
 		vulkan_want_exact_f32();
 	}
 
-	ggml_backend_t backend = init_compute_backend(p.device, p.gpu, p.threads);
+	NarSession * s = new NarSession;
+	ggml_backend_t backend = s->backend = init_compute_backend(p.device, p.gpu, p.threads);
 	printf("backend: %s (%s)\n",
 	       ggml_backend_name(backend),
 	       ggml_backend_dev_description(ggml_backend_get_device(backend)));
 
 	// model -----------------------------------------------------------------
-	Model model;
+	Model & model = s->model;
 	{
 		ggml_init_params ip = {
 			/*.mem_size   =*/ ggml_tensor_overhead() * 1024,
@@ -915,6 +921,39 @@ int run_nar(const NarParams & p)
 
 	gguf_free(gc_ar);
 	gguf_free(gc_nar);
+	return s;
+}
+
+void nar_close(NarSession * s)
+{
+	if (s == nullptr)
+	{
+		return;
+	}
+	ggml_free(s->model.ctx);
+	ggml_backend_buffer_free(s->model.abuf);
+	ggml_backend_buffer_free(s->model.nbuf);
+	ggml_backend_free(s->backend);
+	delete s;
+}
+
+int run_nar(const NarParams & p)
+{
+	ggml_time_init();
+
+	NarSession * s = p.session != nullptr ? *p.session : nullptr;
+	if (s == nullptr)
+	{
+		s = nar_open(p);
+		if (p.session != nullptr)
+		{
+			*p.session = s;
+		}
+	}
+	const ggml_backend_t backend = s->backend;
+	const Model &        model   = s->model;
+	const Config &       c       = model.cfg;
+	const int64_t        vocab   = model.get("token_embd.weight")->ne[1];
 
 	// inputs ----------------------------------------------------------------
 	// `yue2 song` passes the AR's tokens straight over; everyone else reads the
@@ -1265,9 +1304,9 @@ int run_nar(const NarParams & p)
 	}
 	printf("wrote:   %s [%lld, %d]\n", p.output.c_str(), (long long) T, c.latent_dim);
 
-	ggml_free(model.ctx);
-	ggml_backend_buffer_free(model.abuf);
-	ggml_backend_buffer_free(model.nbuf);
-	ggml_backend_free(backend);
+	if (p.session == nullptr)
+	{
+		nar_close(s);
+	}
 	return 0;
 }

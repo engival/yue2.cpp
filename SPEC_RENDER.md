@@ -25,6 +25,8 @@ second half itself.
 - Per song: NAR, VAE, tags, `config.json`, `result.json`, through the function `batch`
   itself uses (`render_job`), then `ar_handoff.json` is removed and
   `rendered: <seconds> <artifacts dir>` is printed.
+- The NAR and VAE weights load with the first song and stay loaded until stdin closes
+  (about 5.3 GiB between songs); every other command still loads them per song.
 - Any error is fatal, as a NAR failure is in `batch`; the hand-off stays, so another
   worker can take the song.
 - `config.json` gets `render_device` only when it is not the AR's device.

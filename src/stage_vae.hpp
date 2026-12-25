@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <string>
 
+// Holds the loaded weights between songs, as NarSession does for the NAR.
+struct VaeSession;
+
 struct VaeParams
 {
 	std::string model;
@@ -25,11 +28,13 @@ struct VaeParams
 	bool      full        = false;
 	bool      vk_f16_matmul = false;
 	int       opus_bitrate  = opus::BITRATE_DEFAULT;   // --opus-bitrate, kbit/s, for an .opus output
+	VaeSession ** session = nullptr;   // see NarParams::session
 	vorbis::Tags tags;   // Vorbis comments for a .flac or .opus output; `yue2 song` fills them
 };
 
 VaeParams parse_vae_args(const char * argv0, int argc, char ** argv);
 int       run_vae(const VaeParams & p);
+void      vae_close(VaeSession * s);
 
 // What a VAE GGUF is, from its metadata alone: the Ruach Studio YuE2-VAE-RS x3
 // layout ("yue2-vae.*" keys) is float32 only and outputs 1920*T samples (no -64).

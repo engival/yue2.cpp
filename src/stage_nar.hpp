@@ -8,6 +8,9 @@
 #include <string>
 #include <vector>
 
+// Holds the loaded weights between songs; made by the first run_nar that is given one.
+struct NarSession;
+
 struct NarParams
 {
 	std::string ar_model;
@@ -44,7 +47,13 @@ struct NarParams
 	const std::vector<int32_t> * prefix_in = nullptr;
 	const std::vector<int32_t> * codec_in  = nullptr;
 	const std::vector<float>   * noise_in  = nullptr;
+
+	// Not null: run_nar loads into *session if it is empty, uses what is there
+	// otherwise, and leaves it loaded for nar_close(). The caller keeps the models,
+	// the device, the precision and the adapters the same from run to run.
+	NarSession ** session = nullptr;
 };
 
 NarParams parse_nar_args(const char * argv0, int argc, char ** argv);
 int       run_nar(const NarParams & p);
+void      nar_close(NarSession * s);

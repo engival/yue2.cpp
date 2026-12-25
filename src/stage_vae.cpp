@@ -936,10 +936,15 @@ VaeParams parse_vae_args(const char * argv0, int argc, char ** argv)
 	return p;
 }
 
-int run_vae(const VaeParams & p)
+// The device and the weights, everything of a run that does not depend on the song.
+struct VaeSession
 {
-	ggml_time_init();
+	ggml_backend_t backend = nullptr;
+	Model          model;
+};
 
+static VaeSession * vae_open(const VaeParams & p)
+{
 	// backend ---------------------------------------------------------------
 	// Every Conv1d here is im2col + mul_mat, and fp16 operand staging silently
 	// costs ~1.7e-4 relative error per conv, which the decoder's ~40 SnakeBeta
@@ -950,18 +955,49 @@ int run_vae(const VaeParams & p)
 		vulkan_want_exact_f32();
 	}
 
-	ggml_backend_t backend = init_compute_backend(p.device, p.gpu, p.threads);
+	VaeSession * s = new VaeSession;
+	ggml_backend_t backend = s->backend = init_compute_backend(p.device, p.gpu, p.threads);
 	printf("backend: %s (%s)\n",
 	       ggml_backend_name(backend),
 	       ggml_backend_dev_description(ggml_backend_get_device(backend)));
 
 	// model -----------------------------------------------------------------
-	Model model;
+	Model & model = s->model;
 	int64_t t0 = now_us();
 	load_model(p.model.c_str(), backend, model);
 	printf("load:    %.3f s (%zu tensors, %.1f MiB)\n",
 	       (now_us() - t0) / 1e6, model.tensors.size(),
 	       ggml_backend_buffer_get_size(model.wbuf) / 1024.0 / 1024.0);
+	return s;
+}
+
+void vae_close(VaeSession * s)
+{
+	if (s == nullptr)
+	{
+		return;
+	}
+	ggml_free(s->model.wctx);
+	ggml_backend_buffer_free(s->model.wbuf);
+	ggml_backend_free(s->backend);
+	delete s;
+}
+
+int run_vae(const VaeParams & p)
+{
+	ggml_time_init();
+
+	VaeSession * session = p.session != nullptr ? *p.session : nullptr;
+	if (session == nullptr)
+	{
+		session = vae_open(p);
+		if (p.session != nullptr)
+		{
+			*p.session = session;
+		}
+	}
+	const ggml_backend_t backend = session->backend;
+	const Model &        model   = session->model;
 	if (model.cfg.output_padding)
 	{
 		// YuE2-VAE-RS x3: float32 only (its weights and the exact-F32 Vulkan
@@ -1166,9 +1202,10 @@ int run_vae(const VaeParams & p)
 		printf("wrote:   %s\n", p.output.c_str());
 	}
 
-	ggml_free(model.wctx);
-	ggml_backend_buffer_free(model.wbuf);
-	ggml_backend_free(backend);
+	if (p.session == nullptr)
+	{
+		vae_close(session);
+	}
 	return 0;
 }
 

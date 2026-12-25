@@ -717,6 +717,12 @@ BatchParams resolve_models(const BatchParams & given)
 	return p;
 }
 
+struct Loaded
+{
+	NarSession * nar = nullptr;
+	VaeSession * vae = nullptr;
+};
+
 struct Rendered
 {
 	double audio_seconds = 0;
@@ -725,10 +731,10 @@ struct Rendered
 
 // NAR + VAE for one song whose tokens are in `ar` and in the job's artifacts
 // directory; writes the audio, config.json and result.json. `t0` is what
-// e2e_seconds counts from.
+// e2e_seconds counts from. `keep`: the models stay loaded in it for the next song.
 Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & ar,
 	const json & draft, const std::string & ar_device, const flac::Tags & tags,
-	const std::string & tag, const VaeModelInfo & vinfo, double t0)
+	const std::string & tag, const VaeModelInfo & vinfo, double t0, Loaded * keep = nullptr)
 {
 	const std::string dir = job.artifacts + "/";
 
@@ -785,6 +791,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 	nar.prefix_in = &ar.prefix_sem;
 	nar.codec_in  = &ar.codes;
 	nar.noise_in  = &noise_data;
+	nar.session   = keep != nullptr ? &keep->nar : nullptr;
 
 	std::string card;
 	pick_nar_flags(p, (int64_t) ar.prefix_sem.size(), frames, nar, card);
@@ -809,6 +816,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 	vae.threads       = p.threads;
 	vae.vk_f16_matmul = nar.vk_f16_matmul;
 	vae.opus_bitrate  = p.opus_bitrate;
+	vae.session       = keep != nullptr ? &keep->vae : nullptr;
 	if (!p.no_tags)
 	{
 		// Finds the artifacts directory a FLAC came from without saying what is in it.
@@ -1263,6 +1271,7 @@ int run_render(const BatchParams & given)
 	const VaeModelInfo vinfo = vae_model_info(p.vae_model);
 	printf("render:  ready on %s\n", device_name(p).c_str());
 
+	Loaded      models;   // about 5.3 GiB, from the first song until stdin closes
 	std::string line;
 	while (std::getline(std::cin, line))
 	{
@@ -1296,13 +1305,15 @@ int run_render(const BatchParams & given)
 				die("%s: %s", job.artifacts.c_str(), err.c_str());
 			}
 		}
-		render_job(p, job, h.ar, h.draft, h.device, tags, "", vinfo, t0 - h.seconds);
+		render_job(p, job, h.ar, h.draft, h.device, tags, "", vinfo, t0 - h.seconds, &models);
 
 		// Consumed: a directory that still holds it is a song waiting for its NAR.
 		std::error_code ec;
 		std::filesystem::remove(job.artifacts + "/" + HANDOFF, ec);
 		printf("rendered: %.2f s %s\n", now_seconds() - t0, job.artifacts.c_str());
 	}
+	nar_close(models.nar);
+	vae_close(models.vae);
 	return 0;
 }
 
