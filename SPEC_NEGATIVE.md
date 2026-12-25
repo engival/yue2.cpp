@@ -368,3 +368,18 @@ force text (`abc_template`, SPEC_TEMPLATE §3); this forces one header value.
    (§8.4 item 3) passes, guidance starts after `K:` as §9.
 5. Unit cases in `yue2-guidance` for the `Q:` detector across token splits and for the
    errors. Determinism with `score_tempo` set.
+
+## 11. `score_key`: forcing the score's key
+
+§10 for the `K:` line. `"score_key": "Gm"`: a tonic `A`–`G`, optional `#` / `b`,
+optional `m`, at most seven sharps or flats; absent / `null` = unchanged. Everything
+before `K:` stays the model's own, which is the difference from an `abc_template`
+that ends in `K:Gm` + `%%yue2-continue`.
+
+- Same cut-and-feed: the cut falls right after the header line's `K:`, and `Gm\n` is
+  forced. A header that reaches its body without a `K:` line gets a whole one inserted
+  before that line — after the inserted `Q:` line, when `score_tempo` is also missing.
+- A forced `K:` line closes the header, so with `cfg_score` the guidance weight (§9.2)
+  is on for the very next draw, as after a sampled `K:` line.
+- Errors as in §10.2, for the same requests.
+- `plan.json` and `config.json` record `score_key`. Not in the engine's `request.json`.

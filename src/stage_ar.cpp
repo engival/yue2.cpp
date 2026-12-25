@@ -290,6 +290,7 @@ struct Request
 	double      cfg_score  = 1.0;                 // "cfg_score": the abc phase's guidance (§8)
 	bool        has_tempo  = false;               // "score_tempo": the forced Q: (§10)
 	double      score_tempo = 0;                  // quarter notes per minute
+	std::string score_key;                        // "score_key": the forced K: (§11), "" = the model's own
 	bool        has_guidance = false;             // "guidance": SPEC_GUIDANCE.md
 	std::vector<GuidanceEntry> guidance;
 	bool        has_keep   = false;               // "semantic_keep": SPEC_KEEP.md
@@ -1340,7 +1341,7 @@ static std::string clock_line(ScoreClock & c, const std::string & line)
 // by. Pure text work, table-tested in
 // tests/guidance.cpp.
 enum HeaderState { HEADER_OPEN, HEADER_KEY, HEADER_BODY };
-enum HeaderCut   { CUT_NONE, CUT_TEMPO, CUT_INSERT };
+enum HeaderCut   { CUT_NONE, CUT_TEMPO, CUT_INSERT, CUT_KEY, CUT_KEY_INSERT };
 
 struct HeaderWatch
 {
@@ -1357,11 +1358,13 @@ static bool field_line(const std::string & line)
 }
 
 // Reads `text` into the watch and returns how much of it was read: all of it,
-// or less when the header closed inside it (the rest is body) or when `force`
-// (a score_tempo job) wants the text cut there. CUT_TEMPO stops right after a
-// line's opening `Q:`; CUT_INSERT stops before the first character of a line
-// that would close a header that has had no `Q:` line.
-static size_t header_scan(HeaderWatch & w, const std::string & text, bool force)
+// or less when the header closed inside it (the rest is body) or when a forced
+// field wants the text cut there. With `force` (a score_tempo job) CUT_TEMPO
+// stops right after a line's opening `Q:`, and CUT_INSERT before the first
+// character of a line that would close a header that has had no `Q:` line.
+// With `force_key` (a score_key job, §11) CUT_KEY stops right after the opening
+// `K:`, and CUT_KEY_INSERT before a line that would open the body without one.
+static size_t header_scan(HeaderWatch & w, const std::string & text, bool force, bool force_key = false)
 {
 	w.cut = CUT_NONE;
 	for (size_t i = 0; i < text.size() && w.state == HEADER_OPEN; i++)
@@ -1387,6 +1390,11 @@ static size_t header_scan(HeaderWatch & w, const std::string & text, bool force)
 			}
 			if (c != 'K')
 			{
+				if (force_key)
+				{
+					w.cut = CUT_KEY_INSERT;
+					return i;
+				}
 				w.state = HEADER_BODY;
 				return i + 1;
 			}
@@ -1406,8 +1414,39 @@ static size_t header_scan(HeaderWatch & w, const std::string & text, bool force)
 				return i + 1;
 			}
 		}
+		if (force_key && w.line == "K:")
+		{
+			w.cut = CUT_KEY;
+			return i + 1;
+		}
 	}
 	return text.size();
+}
+
+// A key as the planner writes one: a tonic A–G, `#` or `b`, and `m` for minor —
+// and one that has a signature, at most seven sharps or flats (G# major has
+// eight; it is written Ab).
+static bool valid_key(const std::string & key)
+{
+	const char * fifths = "FCGDAEB";
+	const char * tonic  = key.empty() ? nullptr : strchr(fifths, key[0]);
+	if (tonic == nullptr)
+	{
+		return false;
+	}
+	int    sharps = (int) (tonic - fifths) - 1;
+	size_t i      = 1;
+	if (i < key.size() && (key[i] == '#' || key[i] == 'b'))
+	{
+		sharps += key[i] == '#' ? 7 : -7;
+		i++;
+	}
+	if (i < key.size() && key[i] == 'm')
+	{
+		sharps -= 3;
+		i++;
+	}
+	return i == key.size() && std::abs(sharps) <= 7;
 }
 
 // SPEC_NEGATIVE §9.3: the header fields a score cannot be timed without, as
@@ -2540,6 +2579,10 @@ static void write_artifacts(const Artifacts & a)
 			plan["score_tempo"]         = a.req->score_tempo;
 			plan["score_tempo_sampled"] = a.tempo_sampled;
 		}
+		if (!a.req->score_key.empty())
+		{
+			plan["score_key"] = a.req->score_key;
+		}
 		if (!a.header_ok)
 		{
 			plan["score_header_ok"] = false;
@@ -3209,6 +3252,17 @@ static std::string parse_request_json(const json & root, const std::string & whe
 		req.has_tempo   = true;
 		req.score_tempo = root["score_tempo"].get<double>();
 	}
+	if (root.contains("score_key") && !root["score_key"].is_null())
+	{
+		// Checked here and not in validate_request: "" is the unset value there.
+		if (!root["score_key"].is_string() || !valid_key(root["score_key"].get<std::string>()))
+		{
+			return strf("%s: \"score_key\" must be a key the way a score's K: line has it, or "
+			            "null: a tonic A-G with # or b, then m for minor, at most seven sharps "
+			            "or flats (\"Gm\", \"Eb\", \"F#m\")", path);
+		}
+		req.score_key = root["score_key"].get<std::string>();
+	}
 	if (root.contains("guidance") && !root["guidance"].is_null())
 	{
 		const std::string err = parse_guidance(root["guidance"], req.guidance);
@@ -3430,6 +3484,36 @@ static std::string validate_request(const Request & r)
 		if (r.cot == "off")
 		{
 			return "\"score_tempo\" forces the score's Q: line, and cot=off writes no score — "
+			       "use cot=melody or cot=full";
+		}
+	}
+
+	// SPEC_NEGATIVE §11: likewise for the key.
+	if (!r.score_key.empty())
+	{
+		if (r.has_keep)
+		{
+			return "\"score_key\" with \"semantic_keep\": the kept codes were sung to a score "
+			       "the request gives, so there is no header to force";
+		}
+		if (r.has_abc)
+		{
+			return "\"score_key\" with \"abc\": the score is given — transpose it instead "
+			       "(scripts/abc_transpose.lua)";
+		}
+		if (r.has_tpl)
+		{
+			return "\"score_key\" with \"abc_template\": the template gives the header — "
+			       "write its K: line instead";
+		}
+		if (r.has_handover)
+		{
+			return "\"score_key\" with \"handover\": a handover reuses its base take's score, "
+			       "so there is no header to force";
+		}
+		if (r.cot == "off")
+		{
+			return "\"score_key\" forces the score's K: line, and cot=off writes no score — "
 			       "use cot=melody or cot=full";
 		}
 	}
@@ -4148,7 +4232,7 @@ struct Seq
 	int                      sec_cuts  = 0;   // cuts this score phase made
 
 	// The score's header as it is written, watched only by a job that has a
-	// use for it: cfg_score and score_tempo (SPEC_NEGATIVE §9.2, §10.2).
+	// use for it: cfg_score, score_tempo and score_key (SPEC_NEGATIVE §9.2, §10.2, §11).
 	HeaderWatch              header;
 };
 
@@ -4259,7 +4343,7 @@ struct Runner
 	// and carried into the semantic phase (or dropped) at the transition.
 	void          score_enter(Seq & q);
 	void          score_close(Seq & q, const std::vector<llama_token> & bridge);
-	void          score_guide(Seq & q);
+	void          score_guide(Seq & q, int first_step);
 	// SPEC_NEGATIVE §9.2, §10.2: the header watch, and the forced Q: line.
 	bool          header_token(Seq & q, llama_token token);
 	const float * blend_row(Seq & q, const float * primary);
@@ -4674,10 +4758,10 @@ void Runner::score_enter(Seq & q)
 	       negative_label(js.req).c_str());
 }
 
-// The header is written (SPEC_NEGATIVE §9.2): from the next abc step on, the
-// score branch carries its weight. Where the song and its negative agree most,
+// The header is written (SPEC_NEGATIVE §9.2): from `first_step`, the next abc
+// step, on, the score branch carries its weight. Where the song and its negative agree most,
 // amplifying their small differences only broke the header's syntax.
-void Runner::score_guide(Seq & q)
+void Runner::score_guide(Seq & q, int first_step)
 {
 	JobState & js = (*states)[q.job];
 	if (!score_guided(js.req))
@@ -4688,19 +4772,19 @@ void Runner::score_guide(Seq & q)
 	if (q.header.state == HEADER_KEY)
 	{
 		printf("%sguidance: score phase guided at %g from abc step %d (after K:)\n",
-		       js.tag.c_str(), js.req.cfg_score, q.step + 1);
+		       js.tag.c_str(), js.req.cfg_score, first_step);
 		return;
 	}
 	fprintf(stderr, "%swarning: the score reached its body without a K: line; the score phase "
-	        "is guided at %g from abc step %d\n", js.tag.c_str(), js.req.cfg_score, q.step + 1);
+	        "is guided at %g from abc step %d\n", js.tag.c_str(), js.req.cfg_score, first_step);
 }
 
 // One sampled abc token while the header is being written, before apply() takes
 // it. It moves the watch, and the header's end is where cfg_score's guidance
-// starts. For a score_tempo job it may also be the token a cut falls in
-// (SPEC_NEGATIVE §10.2): the line's own `Q:` is kept and the rest of the line
-// forced, or a whole `Q:` line goes in ahead of the line that would have closed
-// a header without one. Then, as a template hole's closing token (SPEC_TEMPLATE
+// starts. For a score_tempo or score_key job it may also be the token a cut
+// falls in (SPEC_NEGATIVE §10.2, §11): the line's own `Q:` / `K:` is kept and
+// the rest of the line forced, or a whole line goes in ahead of the line that
+// would have closed a header without one. Then, as a template hole's closing token (SPEC_TEMPLATE
 // §3), the token is never fed: the part of its text before the cut and the
 // forced text are re-tokenized and fed — to the score branch too — and enter
 // the history like a given line, and the next token is drawn from there.
@@ -4709,14 +4793,17 @@ bool Runner::header_token(Seq & q, llama_token token)
 {
 	JobState &        js    = (*states)[q.job];
 	const std::string piece = token_text(vocab, token);
-	const size_t      cut   = header_scan(q.header, piece, js.req.has_tempo);
+	const size_t      cut   = header_scan(q.header, piece, js.req.has_tempo,
+	                                          !js.req.score_key.empty());
 	if (q.header.cut != CUT_NONE)
 	{
-		const bool                     insert = q.header.cut == CUT_INSERT;
-		const std::string              tail   = strf("%s1/4=%g\n", insert ? "Q:" : "",
-		                                             js.req.score_tempo);
+		const bool                     key    = q.header.cut == CUT_KEY || q.header.cut == CUT_KEY_INSERT;
+		const bool                     insert = q.header.cut == CUT_INSERT || q.header.cut == CUT_KEY_INSERT;
+		const char *                   field  = key ? "K:" : "Q:";
+		const std::string              value  = key ? js.req.score_key : strf("1/4=%g", js.req.score_tempo);
+		const std::string              tail   = (insert ? field : "") + value + "\n";
 		const std::vector<llama_token> ids    = tokenize(vocab, piece.substr(0, cut) + tail,
-		                                                 "forced tempo");
+		                                                 "forced header line");
 		// The rest of the score has to fit under the abc cap it was sized by,
 		// and a forced line may be longer than what it replaces. Short of room —
 		// only a tiny --max-abc gets here — the model's own line stands.
@@ -4724,11 +4811,16 @@ bool Runner::header_token(Seq & q, llama_token token)
 		{
 			header_scan(q.header, tail, false);
 			const size_t eol = piece.find('\n', cut);
-			js.tempo_sampled = insert ? json(nullptr)
-			                          : json(piece.substr(cut, eol == std::string::npos ? eol : eol - cut));
-			printf("%sscore: tempo forced to 1/4=%g (the model wrote %s)\n", js.tag.c_str(),
-			       js.req.score_tempo, insert ? "no Q:" : strf("\"Q:%s\"",
-			       js.tempo_sampled.get<std::string>().c_str()).c_str());
+			const std::string wrote = insert ? std::string()
+			                          : piece.substr(cut, eol == std::string::npos ? eol : eol - cut);
+			if (!key)
+			{
+				js.tempo_sampled = insert ? json(nullptr) : json(wrote);
+			}
+			printf("%sscore: %s forced to %s (the model wrote %s)\n", js.tag.c_str(),
+			       key ? "key" : "tempo", value.c_str(),
+			       insert ? strf("no %s", field).c_str()
+			              : strf("\"%s%s\"", field, wrote.c_str()).c_str());
 
 			// Forced text is history (the penalty window) and counts against the
 			// cap, like every other abc token, but no draw was made for it.
@@ -4742,23 +4834,28 @@ bool Runner::header_token(Seq & q, llama_token token)
 			if (score_guided(js.req) && b.live)
 			{
 				const double t0 = now_seconds();
-				b.i_batch = decode_feed(ctx, batch, ids, b.slot, b.pos, "negative forced tempo");
+				b.i_batch = decode_feed(ctx, batch, ids, b.slot, b.pos, "negative forced header line");
 				decodes++;
 				b.fed.insert(b.fed.end(), ids.begin(), ids.end());
 				js.branch_seconds += now_seconds() - t0;
 				fetch_row(b, PHASE_ABC);
 			}
-			feed_tokens(q, ids, (size_t) q.pos + ids.size(), "forced tempo");
+			feed_tokens(q, ids, (size_t) q.pos + ids.size(), "forced header line");
+			// A forced K: line ends the header, and the draw below is already body.
+			if (q.header.state != HEADER_OPEN)
+			{
+				score_guide(q, q.step);
+			}
 			draw(q);
 			return true;
 		}
-		fprintf(stderr, "%swarning: no room left under the abc cap to force Q:1/4=%g; the "
-		        "score keeps its own tempo\n", js.tag.c_str(), js.req.score_tempo);
+		fprintf(stderr, "%swarning: no room left under the abc cap to force %s%s; the "
+		        "score keeps its own\n", js.tag.c_str(), field, value.c_str());
 		header_scan(q.header, piece.substr(cut), false);
 	}
 	if (q.header.state != HEADER_OPEN)
 	{
-		score_guide(q);
+		score_guide(q, q.step + 1);
 	}
 	return false;
 }
@@ -5027,7 +5124,8 @@ void Runner::apply(Seq & q, llama_token token)
 
 	const bool eos = token == (abc ? ABC_END : MUSIC_END);
 	if (abc && !eos && q.header.state == HEADER_OPEN &&
-	    (score_guided(js.req) || js.req.has_tempo) && header_token(q, token))
+	    (score_guided(js.req) || js.req.has_tempo || !js.req.score_key.empty()) &&
+	    header_token(q, token))
 	{
 		return;
 	}
@@ -5082,6 +5180,12 @@ void Runner::apply(Seq & q, llama_token token)
 		fprintf(stderr, "%swarning: the score has no Q:1/4=%g line: it ended before its header "
 		        "was written, or there was no room to force it\n", js.tag.c_str(),
 		        js.req.score_tempo);
+	}
+	if (!js.req.score_key.empty() && js.abc_text.find("\nK:" + js.req.score_key + "\n") == std::string::npos)
+	{
+		fprintf(stderr, "%swarning: the score has no K:%s line: it ended before its header "
+		        "was written, or there was no room to force it\n", js.tag.c_str(),
+		        js.req.score_key.c_str());
 	}
 
 	js.prefix_sem = semantic_prefix(js.prefix_abc, js.abc_ids);
@@ -6327,6 +6431,7 @@ void Runner::finish_job(Seq & q)
 	r.negative_lyrics = js.req.negative_lyrics;
 	r.cfg_score       = js.req.cfg_score;
 	r.score_tempo     = js.req.has_tempo ? js.req.score_tempo : 0;
+	r.score_key       = js.req.score_key;
 	r.card        = card;
 	r.ok          = true;
 	r.is_template = js.is_template;

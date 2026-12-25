@@ -342,6 +342,7 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	cfg["negative_lyrics"] = ar.negative_lyrics;
 	cfg["cfg_score"]       = ar.cfg_score;
 	cfg["score_tempo"]     = ar.score_tempo != 0 ? json(ar.score_tempo) : json(nullptr);
+	cfg["score_key"]       = ar.score_key.empty() ? json(nullptr) : json(ar.score_key);
 	cfg["seed"]            = ar.seed;
 	cfg["backend"]         = "yue2.cpp";
 	cfg["ar_gguf"]         = p.ar_model;

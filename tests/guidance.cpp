@@ -737,6 +737,37 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "
 	  "\"score_tempo\": 90",
 	  "\"score_tempo\" with \"handover\"", "a handover reuses its base take's score" },
+
+	// --- "score_key", SPEC_NEGATIVE §11 -------------------------------------
+	{ "\"score_key\": \"Gm\"",                 nullptr, "a minor key" },
+	{ "\"score_key\": \"Eb\"",                 nullptr, "a flat major key" },
+	{ "\"score_key\": \"D#m\"",                nullptr, "six sharps, as the planner writes it" },
+	{ "\"score_key\": \"C#\"",                 nullptr, "seven sharps" },
+	{ "\"score_key\": \"Abm\"",                nullptr, "seven flats" },
+	{ "\"score_key\": null",                   nullptr, "null is absent" },
+	{ "\"score_key\": \"Gm\", \"score_tempo\": 90, \"cfg_score\": 2, \"negative_lyrics\": true", nullptr,
+	  "with a forced tempo and a guided score phase" },
+	{ "\"score_key\": \"\"",         "\"score_key\" must be a key", "empty is not absent" },
+	{ "\"score_key\": 3",            "\"score_key\" must be a key", "a number for a key" },
+	{ "\"score_key\": \"H\"",        "\"score_key\" must be a key", "no such tonic" },
+	{ "\"score_key\": \"gm\"",       "\"score_key\" must be a key", "a lower-case tonic" },
+	{ "\"score_key\": \"G minor\"",  "\"score_key\" must be a key", "not the planner's spelling" },
+	{ "\"score_key\": \"Gm\\nK:C\"", "\"score_key\" must be a key", "a newline does not get in" },
+	{ "\"score_key\": \"G#\"",       "\"score_key\" must be a key", "eight sharps" },
+	{ "\"score_key\": \"Dbm\"",      "\"score_key\" must be a key", "eight flats" },
+	{ "\"score_key\": \"Gm\", \"abc\": \"X:1\\nK:C\\n\"",
+	  "\"score_key\" with \"abc\"", "a given score has its own K:" },
+	{ "\"score_key\": \"Gm\", "
+	  "\"abc_template\": \"X:1\\nK:C\\n%%yue2-gen bars=4\\n\"",
+	  "\"score_key\" with \"abc_template\"", "a template gives the header" },
+	{ "\"score_key\": \"Gm\", \"cot\": \"off\"",
+	  "\"score_key\" forces the score's K: line, and cot=off writes no score", "cot=off" },
+	{ KEEP_ABC ", \"score_key\": \"Gm\", "
+	  "\"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}",
+	  "\"score_key\" with \"semantic_keep\"", "kept codes sing a given score" },
+	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "
+	  "\"score_key\": \"Gm\"",
+	  "\"score_key\" with \"handover\"", "a handover reuses its base take's score" },
 };
 
 void run_requests()
@@ -1187,6 +1218,45 @@ void run_header()
 		      strf("header(insert %zu)", i + 1).c_str(),
 		      strf("at %zu, cut %d, unforced %d", at, (int) f.cut, (int) u.state),
 		      strf("at %zu, a CUT_INSERT, unforced %d (%s)", c.at, (int) c.unforced, c.why));
+	}
+
+	// A score_key job cuts right after `K:`, in the piece that completes it, and
+	// the forced value then closes the header (§11).
+	{
+		int bad = 0;
+		for (unsigned cuts = 0; cuts < (1u << (key.size() - 1)); cuts++)
+		{
+			const std::vector<std::string> tail = split_by(key, cuts);
+			HeaderWatch w;
+			size_t      at   = header_scan(w, head, false, true);
+			size_t      base = at;
+			for (size_t i = 0; i < tail.size() && w.cut == CUT_NONE; i++)
+			{
+				at    = base + header_scan(w, tail[i], false, true);
+				base += tail[i].size();
+			}
+			const bool cut = at == head.size() + 3 && w.cut == CUT_KEY && w.state == HEADER_OPEN;
+			header_scan(w, "Gm\n", false);
+			bad += cut && w.state == HEADER_KEY ? 0 : 1;
+		}
+		check(bad == 0, "header(K: cut splits)", strf("%d of %u splits wrong", bad,
+		      1u << (key.size() - 1)), "every split cuts after \"K:\"");
+
+		// No K: line: it goes in front of the line that opens the body, after a
+		// missing Q: line when both are forced. A Q: line alone is left be.
+		const std::string bare = "X:1\nM:6/8\nQ:1/4=78\n% intro\n";
+		HeaderWatch       k;
+		const size_t      ka   = header_scan(k, bare, false, true);
+		check(ka == 19 && k.cut == CUT_KEY_INSERT && k.state == HEADER_OPEN, "header(K: insert)",
+		      strf("at %zu, cut %d", ka, (int) k.cut), "at 19, a CUT_KEY_INSERT");
+
+		HeaderWatch  b;
+		const size_t first = header_scan(b, "X:1\n% intro\n", true, true);
+		const bool   tempo = first == 4 && b.cut == CUT_INSERT;
+		header_scan(b, "Q:1/4=90\n", false);
+		const size_t then  = header_scan(b, "% intro\n", true, true);
+		check(tempo && then == 0 && b.cut == CUT_KEY_INSERT, "header(Q: then K: insert)",
+		      strf("tempo at %zu, then %zu, cut %d", first, then, (int) b.cut), "4, then 0, a CUT_KEY_INSERT");
 	}
 
 	// The §9.2 fallback, unforced: where guidance starts without a K: line.

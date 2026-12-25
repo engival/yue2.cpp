@@ -96,7 +96,7 @@ They are optional; `convert_nar.py --lora` (baking a LoRA in) exists only there.
 
 **4. Write a request.** `style` and `lyrics` are required strings; `cot`
 (`off|melody|full`, default `full`), `seed` (integer in `[0, 2**63)`), `id`,
-`abc`, `abc_template` (or `lyrics_file` / `abc_file` / `abc_template_file`, below), `cfg_scale`, `negative_style`, `negative_lyrics`, `cfg_score`, `score_tempo`, `guidance`,
+`abc`, `abc_template` (or `lyrics_file` / `abc_file` / `abc_template_file`, below), `cfg_scale`, `negative_style`, `negative_lyrics`, `cfg_score`, `score_tempo`, `score_key`, `guidance`,
 `sections`, `semantic_keep`, `handover` and `base_take` are optional.
 Lyrics carry `[Section]` tags on
 their own lines:
@@ -109,6 +109,23 @@ their own lines:
   "seed": 1
 }
 ```
+
+What each optional key is for; the paragraphs below have the rules and which ones
+combine:
+
+| key | what it does |
+|---|---|
+| `abc` | sing this score instead of writing one |
+| `abc_template` | a partly written score: `%%yue2-gen` / `%%yue2-chords` lines are holes, `%%yue2-continue` ends an opening |
+| `score_key` | force the key (`"Gm"`); the model writes the rest of the score |
+| `score_tempo` | force the tempo (`90`); the model writes the rest of the score |
+| `cfg_scale` | classifier-free guidance in the semantic phase |
+| `negative_style`, `negative_lyrics` | what that guidance pushes away from |
+| `cfg_score` | guide the score phase with the same negative |
+| `guidance` | weight curves and tag swaps at given frames |
+| `sections` | tag swaps at named score sections |
+| `handover`, `base_take` | pass the song from one style's take to another's at a cut |
+| `semantic_keep` | keep the first N frames of an earlier render |
 
 **Lyrics and scores from files.** `"lyrics_file"`, `"abc_file"` and
 `"abc_template_file"` name a plain UTF-8 text file to read in place of
@@ -267,7 +284,7 @@ no score phase to guide and is an error, as are `guidance` / `sections` /
 `handover` beside it; a `cfg_score` job needs `--parallel 1`. `config.json`
 always records it, `plan.json` when it is not 1, `request.json` never. The score's
 header (`X:` … `K:`) is never guided: the weight is 0 until the first `K:` line is
-written, so the metre and key lines stay the model's own.
+written, so the metre and key lines stay the model's own (or `score_key`'s).
 
 `"score_tempo": t` forces the score's tempo line to `Q:1/4=t` (quarter notes per
 minute, `20 ≤ t ≤ 300`): sampling stops at the header's `Q:`, and the rest of that
@@ -280,7 +297,14 @@ request with no header to write (`abc`, `abc_template`, `semantic_keep`,
 { "style": "…", "lyrics": "…", "score_tempo": 90 }
 ```
 
-`plan.json` records `score_tempo` and what the model had begun to write
+`"score_key": "Gm"` does the same for the key: the model writes its own metre, note
+length and tempo, sampling stops at the header's `K:`, and the key is fed as given
+text before the first note is written. A key is a tonic `A`–`G`, `#` or `b`, and
+`m` for minor. It is used as spelled, and the model has habits: it writes `D#m`,
+`Bbm`, `G#m` and `Ab`, not `Ebm`, `A#m`, `Abm` and `G#`. It combines with
+`score_tempo`, and is an error in the same requests.
+
+`plan.json` records `score_key`, `score_tempo` and what the model had begun to write
 (`score_tempo_sampled`), and — for every job — `"score_header_ok": false` with a
 warning when a score, written or given, lacks a well-formed `M:`, `L:` or `K:`.
 
