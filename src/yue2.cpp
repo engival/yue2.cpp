@@ -23,6 +23,7 @@ static void usage()
 	fprintf(stderr,
 	        "usage: yue2 song  --request R.json --out X.flac|X.opus [--artifacts DIR] ...\n"
 	        "       yue2 batch --jobs jobs.json [--parallel N] [--summary FILE] ...\n"
+	        "       yue2 render [--gpu N] ...   (jobs from `batch --ar-only`, one JSON line each on stdin)\n"
 	        "       yue2 ar    -m AR.gguf --request R.json --artifacts DIR ...\n"
 	        "       yue2 nar   --ar AR.gguf -m NAR.gguf --artifacts DIR -o latent.npy ...\n"
 	        "       yue2 vae   -m VAE.gguf -i latent.npy -o out.flac|out.opus ...\n"
@@ -120,6 +121,10 @@ int main(int argc, char ** argv)
 			die("%s", err.c_str());
 		}
 		return run_batch(p, jobs);
+	}
+	if (cmd == "render")
+	{
+		return run_render(parse_render_args("yue2 render", sub, rest));
 	}
 	if (cmd == "ar")
 	{

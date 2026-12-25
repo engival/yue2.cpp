@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,10 @@ namespace
 const int SAMPLE_RATE  = 48000;
 const int DOWNSAMPLING = 1920;
 const int LATENT_DIM   = 64;
+
+// What `batch --ar-only` leaves in an artifacts directory for `yue2 render`, which
+// removes it. Written last, so its presence means the tokens are complete.
+const char * const HANDOFF = "ar_handoff.json";
 
 // The artifacts directory a run without --artifacts makes for itself. die()
 // goes through exit(), which runs atexit handlers, so a failure anywhere in the
@@ -168,6 +173,16 @@ void usage_batch(const char * argv0)
 }
 
 // This executable's own path — where resolve_gguf() looks for the default GGUFs.
+void usage_render(const char * argv0)
+{
+	fprintf(stderr,
+	        "usage: %s [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
+	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16] [--threads N]\n"
+	        "        [--nar-lora LORA.safetensors[:S]] [--no-tags] [--opus-bitrate 160]\n"
+	        "stdin: one {\"artifacts\": DIR, \"out\": X.flac|X.opus} per line, each DIR left by\n"
+	        "`yue2 batch --ar-only`; prints \"rendered: SECONDS DIR\" after each one\n", argv0);
+}
+
 std::filesystem::path exe_path()
 {
 #ifdef _WIN32
@@ -323,10 +338,37 @@ json json_template(const TemplateStats & t)
 	return out;
 }
 
+std::string device_name(const BatchParams & p)
+{
+	return p.device == "vulkan" ? "vulkan:" + std::to_string(p.gpu) : "cpu";
+}
+
+// config.json's "draft" block, null without --draft. SPEC_DRAFT §5.
+json json_draft(const DraftParams & d, const std::string & sha, const std::string & type)
+{
+	if (d.file.empty())
+	{
+		return nullptr;
+	}
+	json out = json::object();
+	out["file"]   = std::filesystem::path(d.file).filename().string();
+	out["sha256"] = sha;
+	out["type"]   = type;
+	out["k"]      = d.k;
+	out["lambda"] = d.lambda;
+	out["q"]      = d.q_raw ? "raw" : "shaped";
+	out["window"] = d.window;
+	if (d.extract_only)
+	{
+		out["extract_only"] = true;
+	}
+	return out;
+}
+
 // config.json, minus the fields that only meant something under torch (see
 // src/STATUS_SINGLE.md for the list of drops).
 void write_config(const std::string & dir, const BatchParams & p, const ArResult & ar,
-	const std::string & draft_sha, const VaeModelInfo & vinfo)
+	const json & draft, const VaeModelInfo & vinfo, const std::string & ar_device)
 {
 	json gen = json::object();
 	gen["ode_steps"]  = p.steps;
@@ -348,8 +390,13 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	cfg["ar_gguf"]         = p.ar_model;
 	cfg["nar_gguf"]        = p.nar_model;
 	cfg["vae_gguf"]        = p.vae_model;
-	cfg["device"]          = p.device == "vulkan" ? "vulkan:" + std::to_string(p.gpu) : "cpu";
+	cfg["device"]          = ar_device;
 	cfg["card"]            = ar.card;
+	// SPEC_RENDER: only when another device than the AR's did the NAR and the VAE.
+	if (device_name(p) != ar_device)
+	{
+		cfg["render_device"] = device_name(p);
+	}
 	cfg["nar_precision"]   = p.nar_f32 ? "f32" : "f16-staged";
 	// SPEC_LORA §2: only present when adapters were merged, so a run without
 	// --nar-lora writes exactly the config.json it always did.
@@ -368,20 +415,8 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	}
 	// SPEC_DRAFT §5: only with --draft, so a run without it writes exactly the
 	// config.json it always did.
-	if (!p.draft.file.empty())
+	if (!draft.is_null())
 	{
-		json draft = json::object();
-		draft["file"]   = std::filesystem::path(p.draft.file).filename().string();
-		draft["sha256"] = draft_sha;
-		draft["type"]   = ar.draft_type;
-		draft["k"]      = p.draft.k;
-		draft["lambda"] = p.draft.lambda;
-		draft["q"]      = p.draft.q_raw ? "raw" : "shaped";
-		draft["window"] = p.draft.window;
-		if (p.draft.extract_only)
-		{
-			draft["extract_only"] = true;
-		}
 		cfg["draft"] = draft;
 	}
 	cfg["vae_decode"]      = "halo_crop";
@@ -427,7 +462,8 @@ void write_result(const std::string & dir, const ArResult & ar, const std::strin
 	std::vector<std::string> names;
 	for (const std::filesystem::directory_entry & e : std::filesystem::directory_iterator(dir))
 	{
-		if (e.is_regular_file() && e.path().filename() != "result.json")
+		if (e.is_regular_file() && e.path().filename() != "result.json" &&
+		    e.path().filename() != HANDOFF)
 		{
 			names.push_back(e.path().filename().string());
 		}
@@ -594,6 +630,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
 		} else if (a == "--continue-on-error") {
 			p.continue_on_error = true;
+		} else if (a == "--ar-only") {
+			p.ar_only = true;
 		} else if (a == "--guidance-trace") {
 			p.guidance_trace = true;
 		} else if (a == "--no-tags") {
@@ -632,26 +670,13 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 	return p;
 }
 
-// SPEC_BATCH §4.5: the AR decodes every job in one context and frees it, then
-// the NAR and the VAE run per job in file order — both are compute-bound and
-// gain nothing from batching, and freeing first keeps the peak at
-// max(AR batch, one NAR) instead of their sum.
-int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
+namespace
 {
-	ggml_time_init();
-	const double t_batch0 = now_seconds();
 
-	// The jobs file has just been read and nothing has been loaded yet: an
-	// Opus-less build turns an .opus output away here, not after the render.
-	for (const ArJob & job : jobs)
-	{
-		const std::string err = opus::check_support(job.out);
-		if (!err.empty())
-		{
-			die("%s", err.c_str());
-		}
-	}
-
+// What `batch` and `render` settle before a model loads: the Vulkan precision and
+// the three GGUFs.
+BatchParams resolve_models(const BatchParams & given)
+{
 	// ggml-vulkan reads the exactness switch once per device init, and the AR
 	// inits the device first — so --nar-f32 has to be set here, not inside
 	// run_nar, or the NAR would silently keep the fp16-staged pipelines. It
@@ -682,14 +707,338 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	// with the default fp16-staged NAR the decode would silently lose its top
 	// end. --nar-f32 switches the whole process to exact F32 (and sets the
 	// Vulkan pipelines above, before the AR initialises the device).
-	const VaeModelInfo vinfo = vae_model_info(p.vae_model);
-	if (vinfo.ruach && p.device == "vulkan" && !p.nar_f32)
+	if (!p.ar_only && vae_model_info(p.vae_model).ruach && p.device == "vulkan" && !p.nar_f32)
 	{
 		die("%s is a float32-only decoder (YuE2-VAE-RS x3) and song/batch decode the VAE "
 		    "in-process at the NAR's Vulkan precision: rerun with --nar-f32, or decode the "
 		    "saved latent separately: yue2 vae -m %s -i ARTIFACTS/latent.npy -o OUT.flac",
 		    p.vae_model.c_str(), p.vae_model.c_str());
 	}
+	return p;
+}
+
+struct Rendered
+{
+	double audio_seconds = 0;
+	double e2e_seconds   = 0;
+};
+
+// NAR + VAE for one song whose tokens are in `ar` and in the job's artifacts
+// directory; writes the audio, config.json and result.json. `t0` is what
+// e2e_seconds counts from.
+Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & ar,
+	const json & draft, const std::string & ar_device, const flac::Tags & tags,
+	const std::string & tag, const VaeModelInfo & vinfo, double t0)
+{
+	const std::string dir = job.artifacts + "/";
+
+	const int64_t frames = (int64_t) ar.codes.size();
+	if (frames < 1)
+	{
+		die("%sthe AR stage produced no semantic tokens", tag.c_str());
+	}
+
+	// ---- noise ---------------------------------------------------------
+
+	std::vector<float> noise_data;
+	if (job.noise_path.empty())
+	{
+		noise_data = noise::gaussian(ar.seed, frames, LATENT_DIM);
+		printf("%snoise:   mt19937_64(%llu) + Box-Muller, [%lld, %d]\n", tag.c_str(),
+		       (unsigned long long) ar.seed, (long long) frames, LATENT_DIM);
+	} else {
+		npy::Array loaded;
+		const std::string err = npy::load(job.noise_path.c_str(), loaded);
+		if (!err.empty())
+		{
+			die("%s%s", tag.c_str(), err.c_str());
+		}
+		if (loaded.shape.size() != 2 || loaded.shape[0] < frames ||
+		    loaded.shape[1] != LATENT_DIM)
+		{
+			die("%s--noise must be float32 [>=%lld, %d]",
+			    tag.c_str(), (long long) frames, LATENT_DIM);
+		}
+		loaded.data.resize((size_t) (frames * LATENT_DIM));
+		noise_data.swap(loaded.data);
+		printf("%snoise:   %s\n", tag.c_str(), job.noise_path.c_str());
+	}
+	{
+		const std::string err = npy::save((dir + "nar_noise.npy").c_str(),
+			{ frames, (int64_t) LATENT_DIM }, noise_data.data());
+		if (!err.empty())
+		{
+			die("%s%s", tag.c_str(), err.c_str());
+		}
+	}
+
+	// ---- NAR -----------------------------------------------------------
+
+	NarParams nar;
+	nar.ar_model  = p.ar_model;
+	nar.model     = p.nar_model;
+	nar.output    = dir + "latent.npy";
+	nar.device    = p.device;
+	nar.gpu       = p.gpu;
+	nar.steps     = p.steps;
+	nar.nar_lora  = p.nar_lora;
+	nar.prefix_in = &ar.prefix_sem;
+	nar.codec_in  = &ar.codes;
+	nar.noise_in  = &noise_data;
+
+	std::string card;
+	pick_nar_flags(p, (int64_t) ar.prefix_sem.size(), frames, nar, card);
+
+	const double t_nar0 = now_seconds();
+	run_nar(nar);
+	const double nar_seconds = now_seconds() - t_nar0;
+
+	// ---- VAE -----------------------------------------------------------
+	// In this process, on the device the NAR just used, at the same matmul
+	// precision: the fp16-staged decode is 58.5 dB from the exact-F32 one
+	// and a listening test could not separate them, while the exact path
+	// needs a Vulkan device init the NAR cannot share
+	// (docs/vulkan_burst_investigation.md). `yue2 vae` remains the exact
+	// reference decoder.
+	VaeParams vae;
+	vae.model         = p.vae_model;
+	vae.input         = nar.output;
+	vae.output        = job.out;
+	vae.device        = p.device;
+	vae.gpu           = p.gpu;
+	vae.threads       = p.threads;
+	vae.vk_f16_matmul = nar.vk_f16_matmul;
+	vae.opus_bitrate  = p.opus_bitrate;
+	if (!p.no_tags)
+	{
+		// Finds the artifacts directory a FLAC came from without saying what is in it.
+		vae.tags = tags;
+		vae.tags.emplace_back("YUE2_ID", sha256_file_hex(dir + "semantic.npy").substr(0, 16));
+	}
+
+	const double t_vae0 = now_seconds();
+	run_vae(vae);
+	const double vae_seconds = now_seconds() - t_vae0;
+
+	// ---- artifacts -----------------------------------------------------
+
+	const double  e2e_seconds   = now_seconds() - t0;
+	const int64_t audio_samples = (int64_t) DOWNSAMPLING * frames - (vinfo.ruach ? 0 : 64);
+	write_config(dir, p, ar, draft, vinfo, ar_device);
+	write_result(dir, ar, card, audio_samples, nar_seconds, vae_seconds, e2e_seconds);
+
+	printf("%stotal:   abc %.1f s, semantic %.1f s, nar %.1f s, vae %.1f s\n", tag.c_str(),
+	       ar.abc.seconds, ar.semantic.seconds, nar_seconds, vae_seconds);
+	printf("%s[gen] %.1fs\n", tag.c_str(), e2e_seconds);
+	printf("%s[done] %s\n", tag.c_str(), job.out.c_str());
+
+	Rendered out;
+	out.audio_seconds = (double) audio_samples / SAMPLE_RATE;
+	out.e2e_seconds   = e2e_seconds;
+	return out;
+}
+
+// ---- the AR -> render hand-off (SPEC_RENDER.md) ------------------------------
+// Everything render_job() needs of an ArResult that prefix.npy and semantic.npy
+// do not already hold.
+json handoff_stats(const GenStats & st)
+{
+	json out = json::object();
+	out["output_tokens"]           = st.output_tokens;
+	out["content_tokens"]          = st.content_tokens;
+	out["prefix_tokens"]           = st.prefix_tokens;
+	out["seconds"]                 = st.seconds;
+	out["prefill_seconds"]         = st.prefill_seconds;
+	out["ttft_seconds"]            = st.ttft_seconds;
+	out["output_tps"]              = st.output_tps;
+	out["truncated"]               = st.truncated;
+	out["cfg_branches"]            = st.cfg_branches;
+	out["guided_steps"]            = st.guided_steps;
+	out["branch_prefill_seconds"]  = st.branch_prefill_seconds;
+	out["kept_frames"]             = st.kept_frames;
+	out["keep_prefill_seconds"]    = st.keep_prefill_seconds;
+	out["section_cuts"]            = st.section_cuts;
+	out["section_prefill_seconds"] = st.section_prefill_seconds;
+	out["draft_rounds"]            = st.draft_rounds;
+	out["draft_proposed"]          = st.draft_proposed;
+	out["draft_accepted"]          = st.draft_accepted;
+	out["tested_per_depth"]        = st.tested_per_depth;
+	out["accepted_per_depth"]      = st.accepted_per_depth;
+	out["draft_seconds"]           = st.draft_seconds;
+	out["verify_seconds"]          = st.verify_seconds;
+	return out;
+}
+
+GenStats handoff_stats(const json & in)
+{
+	GenStats st;
+	in.at("output_tokens").get_to(st.output_tokens);
+	in.at("content_tokens").get_to(st.content_tokens);
+	in.at("prefix_tokens").get_to(st.prefix_tokens);
+	in.at("seconds").get_to(st.seconds);
+	in.at("prefill_seconds").get_to(st.prefill_seconds);
+	in.at("ttft_seconds").get_to(st.ttft_seconds);
+	in.at("output_tps").get_to(st.output_tps);
+	in.at("truncated").get_to(st.truncated);
+	in.at("cfg_branches").get_to(st.cfg_branches);
+	in.at("guided_steps").get_to(st.guided_steps);
+	in.at("branch_prefill_seconds").get_to(st.branch_prefill_seconds);
+	in.at("kept_frames").get_to(st.kept_frames);
+	in.at("keep_prefill_seconds").get_to(st.keep_prefill_seconds);
+	in.at("section_cuts").get_to(st.section_cuts);
+	in.at("section_prefill_seconds").get_to(st.section_prefill_seconds);
+	in.at("draft_rounds").get_to(st.draft_rounds);
+	in.at("draft_proposed").get_to(st.draft_proposed);
+	in.at("draft_accepted").get_to(st.draft_accepted);
+	in.at("tested_per_depth").get_to(st.tested_per_depth);
+	in.at("accepted_per_depth").get_to(st.accepted_per_depth);
+	in.at("draft_seconds").get_to(st.draft_seconds);
+	in.at("verify_seconds").get_to(st.verify_seconds);
+	return st;
+}
+
+void write_handoff(const ArJob & job, const ArResult & ar, const json & draft,
+	const std::string & device, const std::string & as_given, double seconds)
+{
+	const std::string dir = job.artifacts + "/";
+	write_file_or_die(dir + "ar_request.json", as_given);
+
+	json out = json::object();
+	out["frames"]          = ar.codes.size();
+	out["seconds"]         = seconds;
+	out["device"]          = device;
+	out["draft"]           = draft;
+	out["noise"]           = job.noise_path;
+	out["abc"]             = handoff_stats(ar.abc);
+	out["semantic"]        = handoff_stats(ar.semantic);
+	out["seed"]            = ar.seed;
+	out["cot"]             = ar.cot;
+	out["cfg_scale"]       = ar.cfg_scale;
+	out["negative_style"]  = ar.negative_style;
+	out["negative_lyrics"] = ar.negative_lyrics;
+	out["cfg_score"]       = ar.cfg_score;
+	out["score_tempo"]     = ar.score_tempo;
+	out["score_key"]       = ar.score_key;
+	out["card"]            = ar.card;
+	out["template"]        = ar.is_template ? json_template(ar.tpl) : json(nullptr);
+	out["parallel"]        = ar.parallel;
+	out["slot"]            = ar.slot;
+	out["batch_jobs"]      = ar.batch_jobs;
+	out["draft_type"]      = ar.draft_type;
+
+	// Renamed into place: a driver that was killed never finds half of one.
+	write_file_or_die(dir + HANDOFF + ".tmp", dump_py(out));
+	std::error_code ec;
+	std::filesystem::rename(dir + HANDOFF + ".tmp", dir + HANDOFF, ec);
+	if (ec)
+	{
+		die("cannot write %s%s: %s", dir.c_str(), HANDOFF, ec.message().c_str());
+	}
+	printf("ready:   %zu frames %s\n", ar.codes.size(), job.artifacts.c_str());
+}
+
+struct Handoff
+{
+	ArResult    ar;
+	json        draft;
+	std::string device;
+	double      seconds = 0;   // from the start of the AR batch to this song's tokens
+};
+
+std::vector<int32_t> load_tokens(const std::string & path)
+{
+	npy::ArrayI32     loaded;
+	const std::string err = npy::load_i32(path.c_str(), loaded);
+	if (!err.empty())
+	{
+		die("%s", err.c_str());
+	}
+	return loaded.data;
+}
+
+// Fills job.noise_path from the file, besides what it returns.
+Handoff read_handoff(ArJob & job)
+{
+	const std::string path = job.artifacts + "/" + HANDOFF;
+	std::string       body;
+	const std::string err = read_file(path, body);
+	if (!err.empty())
+	{
+		die("%s — did `yue2 batch --ar-only` finish this song?", err.c_str());
+	}
+
+	Handoff h;
+	try
+	{
+		const json in = json::parse(body);
+		in.at("device").get_to(h.device);
+		in.at("seconds").get_to(h.seconds);
+		h.draft = in.at("draft");
+		in.at("noise").get_to(job.noise_path);
+
+		ArResult & ar = h.ar;
+		ar.abc      = handoff_stats(in.at("abc"));
+		ar.semantic = handoff_stats(in.at("semantic"));
+		in.at("seed").get_to(ar.seed);
+		in.at("cot").get_to(ar.cot);
+		in.at("cfg_scale").get_to(ar.cfg_scale);
+		in.at("negative_style").get_to(ar.negative_style);
+		in.at("negative_lyrics").get_to(ar.negative_lyrics);
+		in.at("cfg_score").get_to(ar.cfg_score);
+		in.at("score_tempo").get_to(ar.score_tempo);
+		in.at("score_key").get_to(ar.score_key);
+		in.at("card").get_to(ar.card);
+		in.at("parallel").get_to(ar.parallel);
+		in.at("slot").get_to(ar.slot);
+		in.at("batch_jobs").get_to(ar.batch_jobs);
+		in.at("draft_type").get_to(ar.draft_type);
+		const json & t = in.at("template");
+		if (!t.is_null())
+		{
+			ar.is_template = true;
+			t.at("holes").get_to(ar.tpl.holes);
+			t.at("retries").get_to(ar.tpl.retries);
+			t.at("rest_filled").get_to(ar.tpl.rest_filled);
+			t.at("primer_tokens").get_to(ar.tpl.primer_tokens);
+			t.at("given_tokens").get_to(ar.tpl.given_tokens);
+			t.at("sampled_tokens").get_to(ar.tpl.sampled_tokens);
+			t.at("offlength_bars").get_to(ar.tpl.offlength_bars);
+			t.at("continued_tokens").get_to(ar.tpl.continued_tokens);
+			t.at("chord_lines").get_to(ar.tpl.chord_lines);
+		}
+	} catch (const json::exception & e) {
+		die("%s: %s", path.c_str(), e.what());
+	}
+	h.ar.prefix_sem = load_tokens(job.artifacts + "/prefix.npy");
+	h.ar.codes      = load_tokens(job.artifacts + "/semantic.npy");
+	h.ar.ok         = true;
+	return h;
+}
+
+} // namespace
+
+// SPEC_BATCH §4.5: the AR decodes every job in one context and frees it, then
+// the NAR and the VAE run per job in file order — both are compute-bound and
+// gain nothing from batching, and freeing first keeps the peak at
+// max(AR batch, one NAR) instead of their sum.
+int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
+{
+	ggml_time_init();
+	const double t_batch0 = now_seconds();
+
+	// The jobs file has just been read and nothing has been loaded yet: an
+	// Opus-less build turns an .opus output away here, not after the render.
+	for (const ArJob & job : jobs)
+	{
+		const std::string err = opus::check_support(job.out);
+		if (!err.empty())
+		{
+			die("%s", err.c_str());
+		}
+	}
+
+	const BatchParams  p     = resolve_models(given);
+	const VaeModelInfo vinfo = vae_model_info(p.vae_model);
 
 	// The latent always goes to the artifacts directory: the VAE stage reads it
 	// from there, so a job without `artifacts` still needs one and cleans it up.
@@ -699,6 +1048,11 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	{
 		if (jobs[k].artifacts.empty())
 		{
+			if (p.ar_only)
+			{
+				die("--ar-only: %s has no \"artifacts\" directory to leave its tokens in",
+				    jobs[k].request_path.c_str());
+			}
 			jobs[k].artifacts = temp_artifacts_dir(k);
 			temp_dir[k]       = true;
 		}
@@ -727,6 +1081,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 		{
 			std::filesystem::remove(jobs[k].out, ec);
 		}
+		std::filesystem::remove(jobs[k].artifacts + "/" + HANDOFF, ec);
 	}
 
 	// ---- AR, all jobs in one context ---------------------------------------
@@ -775,14 +1130,22 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	}
 
 	std::vector<ArResult> ar(jobs.size());
+	// The draft head's, for every config.json.
+	const std::string draft_sha = p.draft.file.empty() ? "" : sha256_file_hex(p.draft.file);
+	if (p.ar_only)
+	{
+		ar_params.on_job = [&](size_t k)
+		{
+			write_handoff(jobs[k], ar[k], json_draft(p.draft, draft_sha, ar[k].draft_type),
+				device_name(p), as_given[k], now_seconds() - t_batch0);
+		};
+	}
 	run_ar_batch(ar_params, jobs, ar);
 
 	// ---- NAR + VAE, per job, in file order ---------------------------------
 
 	json summary  = json::array();
 	int  failed   = 0;
-	// The head's, for every config.json: hashed once, after the AR is done with it.
-	const std::string draft_sha = p.draft.file.empty() ? "" : sha256_file_hex(p.draft.file);
 	for (size_t k = 0; k < jobs.size(); k++)
 	{
 		const ArJob & job = jobs[k];
@@ -802,110 +1165,20 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 			continue;
 		}
 
+		if (p.ar_only)
+		{
+			entry["status"] = "tokens";
+			summary.push_back(entry);
+			continue;
+		}
+
 		const std::string dir = job.artifacts + "/";
 
 		// The request as given, next to the request.json the AR stage normalises.
 		write_file_or_die(dir + "ar_request.json", as_given[k]);
 
-		const int64_t frames = (int64_t) ar[k].codes.size();
-		if (frames < 1)
-		{
-			die("%sthe AR stage produced no semantic tokens", tag.c_str());
-		}
-
-		// ---- noise ---------------------------------------------------------
-
-		std::vector<float> noise_data;
-		if (job.noise_path.empty())
-		{
-			noise_data = noise::gaussian(ar[k].seed, frames, LATENT_DIM);
-			printf("%snoise:   mt19937_64(%llu) + Box-Muller, [%lld, %d]\n", tag.c_str(),
-			       (unsigned long long) ar[k].seed, (long long) frames, LATENT_DIM);
-		} else {
-			npy::Array loaded;
-			const std::string err = npy::load(job.noise_path.c_str(), loaded);
-			if (!err.empty())
-			{
-				die("%s%s", tag.c_str(), err.c_str());
-			}
-			if (loaded.shape.size() != 2 || loaded.shape[0] < frames ||
-			    loaded.shape[1] != LATENT_DIM)
-			{
-				die("%s--noise must be float32 [>=%lld, %d]",
-				    tag.c_str(), (long long) frames, LATENT_DIM);
-			}
-			loaded.data.resize((size_t) (frames * LATENT_DIM));
-			noise_data.swap(loaded.data);
-			printf("%snoise:   %s\n", tag.c_str(), job.noise_path.c_str());
-		}
-		{
-			const std::string err = npy::save((dir + "nar_noise.npy").c_str(),
-				{ frames, (int64_t) LATENT_DIM }, noise_data.data());
-			if (!err.empty())
-			{
-				die("%s%s", tag.c_str(), err.c_str());
-			}
-		}
-
-		// ---- NAR -----------------------------------------------------------
-
-		NarParams nar;
-		nar.ar_model  = p.ar_model;
-		nar.model     = p.nar_model;
-		nar.output    = dir + "latent.npy";
-		nar.device    = p.device;
-		nar.gpu       = p.gpu;
-		nar.steps     = p.steps;
-		nar.nar_lora  = p.nar_lora;
-		nar.prefix_in = &ar[k].prefix_sem;
-		nar.codec_in  = &ar[k].codes;
-		nar.noise_in  = &noise_data;
-
-		std::string card;
-		pick_nar_flags(p, (int64_t) ar[k].prefix_sem.size(), frames, nar, card);
-
-		const double t_nar0 = now_seconds();
-		run_nar(nar);
-		const double nar_seconds = now_seconds() - t_nar0;
-
-		// ---- VAE -----------------------------------------------------------
-		// In this process, on the device the NAR just used, at the same matmul
-		// precision: the fp16-staged decode is 58.5 dB from the exact-F32 one
-		// and a listening test could not separate them, while the exact path
-		// needs a Vulkan device init the NAR cannot share
-		// (docs/vulkan_burst_investigation.md). `yue2 vae` remains the exact
-		// reference decoder.
-		VaeParams vae;
-		vae.model         = p.vae_model;
-		vae.input         = nar.output;
-		vae.output        = job.out;
-		vae.device        = p.device;
-		vae.gpu           = p.gpu;
-		vae.threads       = p.threads;
-		vae.vk_f16_matmul = nar.vk_f16_matmul;
-		vae.opus_bitrate  = p.opus_bitrate;
-		if (!p.no_tags)
-		{
-			// Finds the artifacts directory a FLAC came from without saying what is in it.
-			vae.tags = tags[k];
-			vae.tags.emplace_back("YUE2_ID", sha256_file_hex(dir + "semantic.npy").substr(0, 16));
-		}
-
-		const double t_vae0 = now_seconds();
-		run_vae(vae);
-		const double vae_seconds = now_seconds() - t_vae0;
-
-		// ---- artifacts -----------------------------------------------------
-
-		const double  e2e_seconds   = now_seconds() - t_batch0;
-		const int64_t audio_samples = (int64_t) DOWNSAMPLING * frames - (vinfo.ruach ? 0 : 64);
-		write_config(dir, p, ar[k], draft_sha, vinfo);
-		write_result(dir, ar[k], card, audio_samples, nar_seconds, vae_seconds, e2e_seconds);
-
-		printf("%stotal:   abc %.1f s, semantic %.1f s, nar %.1f s, vae %.1f s\n", tag.c_str(),
-		       ar[k].abc.seconds, ar[k].semantic.seconds, nar_seconds, vae_seconds);
-		printf("%s[gen] %.1fs\n", tag.c_str(), e2e_seconds);
-		printf("%s[done] %s\n", tag.c_str(), job.out.c_str());
+		const Rendered done = render_job(p, job, ar[k], json_draft(p.draft, draft_sha, ar[k].draft_type),
+			device_name(p), tags[k], tag, vinfo, t_batch0);
 
 		if (temp_dir[k])
 		{
@@ -913,8 +1186,8 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 		}
 
 		entry["status"]        = "ok";
-		entry["audio_seconds"] = (double) audio_samples / SAMPLE_RATE;
-		entry["e2e_seconds"]   = e2e_seconds;
+		entry["audio_seconds"] = done.audio_seconds;
+		entry["e2e_seconds"]   = done.e2e_seconds;
 		if (ar[k].is_template)
 		{
 			entry["template"] = json_template(ar[k].tpl);
@@ -926,13 +1199,111 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	{
 		write_file_or_die(p.summary, dump_py(summary));
 	}
-	if (jobs.size() > 1)
+	if (jobs.size() > 1 && !p.ar_only)
 	{
 		printf("batch:   %zu/%zu jobs rendered in %.1f s\n",
 		       jobs.size() - (size_t) failed, jobs.size(), now_seconds() - t_batch0);
 	}
 	remove_temp_artifacts();
 	return failed == 0 ? 0 : 1;
+}
+
+BatchParams parse_render_args(const char * argv0, int argc, char ** argv)
+{
+	BatchParams p;
+	for (int i = 1; i < argc; i++)
+	{
+		const std::string a = argv[i];
+		if (a == "--ar")
+		{
+			p.ar_model = need(argc, argv, i);
+		} else if (a == "--nar") {
+			p.nar_model = need(argc, argv, i);
+		} else if (a == "--vae") {
+			p.vae_model = need(argc, argv, i);
+		} else if (a == "--device") {
+			p.device = need(argc, argv, i);
+		} else if (a == "--cpu") {
+			p.device = "cpu";
+		} else if (a == "--gpu") {
+			p.gpu = atoi(need(argc, argv, i));
+		} else if (a == "--steps") {
+			p.steps = atoi(need(argc, argv, i));
+		} else if (a == "--threads") {
+			p.threads = atoi(need(argc, argv, i));
+		} else if (a == "--nar-f32") {
+			p.nar_f32 = true;
+		} else if (a == "--nar-lora") {
+			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
+		} else if (a == "--no-tags") {
+			p.no_tags = true;
+		} else if (a == "--opus-bitrate") {
+			p.opus_bitrate = parse_opus_bitrate(need(argc, argv, i));
+		} else if (a == "--vk-f16-matmul" || a == "--no-vk-f16-matmul") {
+			die_vae_precision(a);
+		} else if (a == "-h" || a == "--help") {
+			usage_render(argv0);
+			exit(0);
+		} else {
+			usage_render(argv0);
+			die("unknown argument %s", a.c_str());
+		}
+	}
+	if (p.steps < 1)
+	{
+		die("--steps must be >= 1");
+	}
+	return p;
+}
+
+int run_render(const BatchParams & given)
+{
+	ggml_time_init();
+	const BatchParams  p     = resolve_models(given);
+	const VaeModelInfo vinfo = vae_model_info(p.vae_model);
+	printf("render:  ready on %s\n", device_name(p).c_str());
+
+	std::string line;
+	while (std::getline(std::cin, line))
+	{
+		if (line.find_first_not_of(" \t\r") == std::string::npos)
+		{
+			continue;
+		}
+		const json root = json::parse(line, nullptr, false);
+		if (!root.is_object() || !root.contains("artifacts") || !root["artifacts"].is_string() ||
+		    !root.contains("out") || !root["out"].is_string())
+		{
+			die("render: not a {\"artifacts\": DIR, \"out\": FILE} line: %s", line.c_str());
+		}
+		ArJob job;
+		job.artifacts = root["artifacts"].get<std::string>();
+		job.out       = root["out"].get<std::string>();
+		std::string err = opus::check_support(job.out);
+		if (!err.empty())
+		{
+			die("%s", err.c_str());
+		}
+
+		const double  t0 = now_seconds();
+		const Handoff h  = read_handoff(job);
+		flac::Tags    tags;
+		if (!p.no_tags)
+		{
+			err = request_tags(job.artifacts + "/ar_request.json", "", tags);
+			if (!err.empty())
+			{
+				die("%s: %s", job.artifacts.c_str(), err.c_str());
+			}
+		}
+		render_job(p, job, h.ar, h.draft, h.device, tags, "", vinfo, t0 - h.seconds);
+
+		// Consumed: a directory that still holds it is a song waiting for its NAR.
+		std::error_code ec;
+		std::filesystem::remove(job.artifacts + "/" + HANDOFF, ec);
+		printf("rendered: %.2f s %s\n", now_seconds() - t0, job.artifacts.c_str());
+	}
+	return 0;
 }
 
 int run_song(const SongParams & p)

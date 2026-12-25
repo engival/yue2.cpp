@@ -4278,6 +4278,7 @@ struct Runner
 	const std::vector<ArJob> * jobs    = nullptr;
 	std::vector<JobState> *    states  = nullptr;
 	std::vector<ArResult> *    results = nullptr;
+	const std::function<void(size_t)> * on_job = nullptr;
 	std::vector<Seq>           seqs;
 	size_t                     queued  = 0;   // next unstarted job
 	int                        active  = 0;
@@ -6452,10 +6453,15 @@ void Runner::finish_job(Seq & q)
 	{
 		die("slot %d still holds %d tokens after it was cleared", q.slot, (int) held + 1);
 	}
+	const size_t finished = (size_t) q.job;
 	q.pos   = 0;
 	q.job   = -1;
 	q.phase = PHASE_DONE;
 	active--;
+	if (on_job != nullptr && *on_job)
+	{
+		(*on_job)(finished);
+	}
 }
 
 void Runner::run()
@@ -7269,6 +7275,7 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	r.jobs      = &jobs;
 	r.states    = &states;
 	r.results   = &results;
+	r.on_job    = &p.on_job;
 	r.seqs.resize((size_t) parallel);
 	for (int i = 0; i < parallel; i++)
 	{
@@ -8389,6 +8396,11 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 		? run_handover(p, jobs[0], states[0], results[0], model, vocab, backend_name)
 		: ar_decode_jobs(p, jobs, states, results, model, vocab, backend_name,
 		                 parallel, rejected);
+
+	if (states[0].req.has_handover && results[0].ok && p.on_job)
+	{
+		p.on_job(0);
+	}
 
 	llama_model_free(model);
 	llama_backend_free();

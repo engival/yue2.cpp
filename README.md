@@ -717,6 +717,19 @@ batch; anything else (including a NAR failure) is still fatal.
 alone, for a caller that runs the NAR and VAE elsewhere; there `out` is ignored
 and `artifacts` is required.
 
+**Two GPUs.** `yue2 batch --ar-only` stops at the tokens and prints
+`ready:   <frames> frames <artifacts dir>` as each song gets there; `yue2 render`
+turns such directories into audio, on any `--gpu`, one JSON line each on stdin:
+
+```bash
+build/yue2 batch --jobs jobs.json --ar-only --gpu 0
+echo '{"artifacts": "out/a", "out": "a.flac"}' | build/yue2 render --gpu 1
+```
+
+It is a worker: keep one per card and feed it songs while the AR is still busy with the
+rest. It prints `rendered: <seconds> <artifacts dir>` after each. On one card the result
+is bit-identical to a plain `batch`. [SPEC_RENDER.md](SPEC_RENDER.md)
+
 **Reproducibility.** A `seed` *selects* a song; it is not a promise to re-create
 one. A batched step runs the matmuls with N rows instead of one, and ggml-vulkan
 picks different kernels and reduction orders for different shapes, so

@@ -28,6 +28,8 @@ manual; this file is where things are and the rules that were learned the hard w
   `convert_nar.py`) and the torch-CPU reference scripts that make goldens.
   `yue2 convert` (`src/convert.cpp`, SPEC_CONVERT.md) is their C++ port and
   must stay byte-identical to them (`tests/gguf_compare.py`, `cmp`).
+- `SPEC_RENDER.md` — `batch --ar-only` + `yue2 render`: the batch cut at the tokens, for
+  drivers that use two GPUs.
 - `SPEC_DRAFT.md` — EAGLE-3 speculative decoding (`--draft`). Behind CMake
   `YUE2_EAGLE3` (default ON) because it uses llama.cpp's experimental
   `src/llama-ext.h`: only `src/draft_eagle3.cpp` may include it; OFF builds the

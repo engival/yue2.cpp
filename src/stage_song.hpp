@@ -54,6 +54,7 @@ struct BatchParams
 	uint64_t    seed     = 0;
 	bool        nar_f32  = false;
 	bool        continue_on_error = false;
+	bool        ar_only  = false;   // --ar-only: stop at the tokens, `yue2 render` does the rest
 	bool        guidance_trace = false;   // per job: only one with its own artifacts traces
 	bool        no_tags  = false;
 	int         opus_bitrate = opus::BITRATE_DEFAULT;
@@ -64,8 +65,15 @@ struct BatchParams
 SongParams  parse_song_args (const char * argv0, int argc, char ** argv);
 BatchParams parse_batch_args(const char * argv0, int argc, char ** argv);
 
+// `yue2 render`: the batch flags that concern the NAR and the VAE.
+BatchParams parse_render_args(const char * argv0, int argc, char ** argv);
+
 int run_song (const SongParams & p);
 int run_batch(const BatchParams & p, std::vector<ArJob> jobs);
+
+// NAR + VAE for songs whose tokens `yue2 batch --ar-only` left on disk, one JSON
+// object per line on stdin until it closes. SPEC_RENDER.md.
+int run_render(const BatchParams & p);
 
 // Where the default GGUFs live and `yue2 convert` writes them: the directory
 // of this executable.

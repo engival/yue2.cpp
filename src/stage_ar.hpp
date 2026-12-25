@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,9 @@ struct ArBatchParams
 	bool        verify_sampler    = false;   // SPEC_SAMPLER.md §4
 	bool        prefix_only       = false;
 	DraftParams draft;
+	// Called from the decode loop as each song finishes, with its index: its
+	// result is filled in and its artifacts are on disk, the others still decode.
+	std::function<void(size_t)> on_job;
 };
 
 // protocol.SongResult timing, as plan.json / result.json record it.
