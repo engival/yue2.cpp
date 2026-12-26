@@ -162,3 +162,21 @@ it becomes the AMD default too. The unfused path on the AMD is both slower and
 less accurate (24 dB) than on the Arc, so the two cards keep different flag
 sets: AMD = `--flash-attn`, Arc = `--query-chunk 8192`. The remaining Arc lever
 is ggml-vulkan's Intel FA tuning (§5), a submodule change.
+
+## 9. llama.cpp pin 9bf5c9e47 (2026-10-05) → 9bb3bcc82 (2026-12-19)
+
+16 steps, AR Q8_0 + NAR F16, `--kv-f16 --flash-attn --vk-f16-matmul`. SNR against
+an exact render (no fp16 flags, AR F16) of the same tokens and noise.
+
+| song | card | old pin | new pin | new pin, flip shader off |
+|---|---|---:|---:|---:|
+| 4109 frames | AMD 7900 XTX | 30.98 dB | 24.97 dB | **30.33 dB** |
+| song B, first 2400 | AMD 7900 XTX | 34.00 dB | 28.96 dB | **34.61 dB** |
+| song C, first 2400 | AMD 7900 XTX | 32.09 dB | 26.70 dB | **29.98 dB** |
+| 4109 frames | Intel Arc B70 | 38.44 dB | 38.05 dB | not used there |
+
+The loss is ggml's "flip" flash-attention shader for RDNA3/4 (llama.cpp #31323),
+spread over the whole song; why it is less precise was not traced. `vulkan_device()`
+sets `GGML_VK_DISABLE_FA_FLIP` on AMD cards. Cost: 0.216-0.225 → 0.237-0.247 s/eval at
+2400 frames, nothing measurable at 4109. The short golden (128 frames) does not see
+this: it reads 36.88 dB on the new pin and 35.91 dB on the old.

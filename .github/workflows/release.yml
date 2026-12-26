@@ -77,6 +77,12 @@ jobs:
           strip "dist/$name/yue2"
           sed "s/@VERSION@/${TAG}/" .github/release/README-QUICKSTART.txt > "dist/$name/README-QUICKSTART.txt"
           cp "$FLAC_LICENSE_FILE" "dist/$name/licenses/libFLAC-COPYING.Xiph.txt"
+          # Linked into ggml-vulkan; the sources it was built from are in the build tree.
+          deps=build/vk-shaderc/_deps
+          cp "$deps/shaderc-src/LICENSE" "dist/$name/licenses/Shaderc-LICENSE.txt"
+          cp "$deps/glslang-src/LICENSE.txt" "dist/$name/licenses/glslang-LICENSE.txt"
+          cp "$deps/spirv-tools-src/LICENSE" "dist/$name/licenses/SPIRV-Tools-LICENSE.txt"
+          cp "$deps/spirv-headers-src/LICENSE" "dist/$name/licenses/SPIRV-Headers-LICENSE.txt"
           tar -C dist -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz"
 
@@ -145,6 +151,12 @@ jobs:
             $lic = "$env:YUE2_VCPKG_INSTALLED\share\$port\copyright"
             if (Test-Path $lic) { Copy-Item $lic "$dir\licenses\$port-copyright.txt" }
           }
+          # Linked into ggml-vulkan; the sources it was built from are in the build tree.
+          $deps = 'build\vk-shaderc\_deps'
+          Copy-Item "$deps\shaderc-src\LICENSE" "$dir\licenses\Shaderc-LICENSE.txt"
+          Copy-Item "$deps\glslang-src\LICENSE.txt" "$dir\licenses\glslang-LICENSE.txt"
+          Copy-Item "$deps\spirv-tools-src\LICENSE" "$dir\licenses\SPIRV-Tools-LICENSE.txt"
+          Copy-Item "$deps\spirv-headers-src\LICENSE" "$dir\licenses\SPIRV-Headers-LICENSE.txt"
           (Get-Content .github\release\README-QUICKSTART.txt) -replace '@VERSION@', $env:TAG |
             Set-Content -Encoding utf8 "$dir\README-QUICKSTART.txt"
           Get-ChildItem -Recurse $dir | ForEach-Object { Write-Host $_.FullName }

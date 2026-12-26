@@ -1,13 +1,17 @@
-Bug-fix release of **yue2.cpp**: YuE2-3B song generation (lyrics + style prompt → full-length 48 kHz stereo FLAC) on ggml/Vulkan. No PyTorch, any GPU with a Vulkan driver.
+**yue2.cpp**: YuE2-3B song generation (lyrics + style prompt → full-length 48 kHz stereo FLAC) on ggml/Vulkan. No PyTorch, any GPU with a Vulkan driver.
 
-## Fixed
+## New since v0.1.1
 
-- **Windows: `yue2 song` failed at the NAR stage** with `truncated tensor data for 'blk.25.attn_k.weight'` (#4). The NAR reads the AR GGUF with its own loader, which seeked with a 32-bit `long` on Windows, so any tensor past 2 GiB in `yue2-ar-q8_0.gguf` could not be read. Seeks are 64-bit now (also in the VAE and `--nar-lora` loaders). Linux was not affected.
+- **`"score_key"`** forces the key of the written score, beside the existing `"score_tempo"`. **`"score_temperature"`** sets the sampling temperature of the score phase, for example to write a new ending after cutting a score that got stuck. The README now has one table of all request options.
+- **`--stop-runaway`** (`song`, `batch`, `ar`): a song whose score gets stuck (50 bars without a sung note, or nearly at the token limit) is stopped before any audio is rendered. Its score is kept and the rest of the batch goes on. Off by default.
+- **Two GPUs**: `yue2 batch --ar-only` writes the tokens on one card while `yue2 render` turns finished ones into audio on the other.
+- **Ruach Studio's YuE2-VAE-RS x3 decoder**: `yue2 vae` reads their GGUFs (CC BY-NC 4.0, not included).
 
-## New since v0.1.0
+## Changed
 
-- **Request text from files**: `"lyrics_file"`, `"abc_file"` and `"abc_template_file"` read plain UTF-8 text files in place of `"lyrics"` / `"abc"` / `"abc_template"`, so no `\n` escapes. Relative paths resolve against the request file. CRLF and a UTF-8 BOM are dropped.
-- **`examples/make-song`** (`.sh` for Linux, `.ps1` / `.bat` for Windows), bundled in the archives: edit the name, style and lyrics at the top, run it, get `examples/NAME/NAME.flac`.
+- **llama.cpp / ggml moved from October to 2026-12-19.** The numerical tests against the PyTorch reference pass on AMD, Intel and CPU, and rendering speed is unchanged on both cards.
+- **A seed gives a different song than it did in v0.1.1.** Seeds were only ever repeatable on the same build and card. To keep a song, keep its `--artifacts` directory: `yue2 nar` and `yue2 vae` render its saved tokens again.
+- Building from source needs Python 3 and CMake 3.22.1+, and no longer `glslc`. The first build downloads and compiles Shaderc.
 
 ## Downloads
 
@@ -17,7 +21,7 @@ Bug-fix release of **yue2.cpp**: YuE2-3B song generation (lyrics + style prompt 
 | `yue2-@VERSION@-windows-x64.zip` | Windows 10/11 x64. `yue2.exe` + FLAC/ogg DLLs; needs a Vulkan driver and the MSVC x64 redistributable. |
 | `SHA256SUMS.txt` | Checksums for both. |
 
-Each archive has a `README-QUICKSTART.txt`. Converted GGUFs from v0.1.0 are still valid; there is no need to convert again.
+Each archive has a `README-QUICKSTART.txt`. GGUFs converted with v0.1.0 or v0.1.1 are still valid; there is no need to convert again.
 
 ## Quick start
 

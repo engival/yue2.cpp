@@ -50,10 +50,15 @@ copied code.
 
 ## Libraries in the release binaries
 
-The prebuilt archives link these statically (Linux) or ship them as DLLs
-(Windows); their license texts are in the archive's `licenses/` directory.
+The prebuilt archives link these statically (Linux) or ship libFLAC and libogg as
+DLLs (Windows); their license texts are in the archive's `licenses/` directory.
 
 - **libFLAC** — Copyright (c) Xiph.Org Foundation and contributors, BSD-3-Clause.
+- **Shaderc** — Copyright (c) The Shaderc Authors (Google), Apache-2.0; with
+  **glslang** (The Khronos Group and others, BSD-3-Clause and other permissive
+  terms), **SPIRV-Tools** (The Khronos Group, Apache-2.0) and **SPIRV-Headers**
+  (The Khronos Group, MIT). ggml's Vulkan backend links them statically, on both
+  platforms, to compile fused shaders at run time.
 - **libogg** (Windows archive only, a libFLAC dependency there) — Copyright (c)
   Xiph.Org Foundation, BSD-3-Clause.
 

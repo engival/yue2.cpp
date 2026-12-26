@@ -7,7 +7,21 @@
 #include "common/util.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
+
+// Sets an environment switch for ggml; a value already there wins.
+inline void set_env_default(const char * name)
+{
+#ifdef _WIN32
+	if (getenv(name) == nullptr)
+	{
+		_putenv_s(name, "1");
+	}
+#else
+	setenv(name, "1", 0);
+#endif
+}
 
 // ggml-vulkan's mul_mm shader stages BOTH operands as float16_t whenever the
 // device advertises fp16 (and the KHR_coopmat path is fp16 by construction),
@@ -20,17 +34,8 @@
 // See docs/vulkan_burst_investigation.md.
 inline void vulkan_want_exact_f32()
 {
-	for (const char * name : { "GGML_VK_DISABLE_F16", "GGML_VK_DISABLE_COOPMAT" })
-	{
-#ifdef _WIN32
-		if (getenv(name) == nullptr)
-		{
-			_putenv_s(name, "1");
-		}
-#else
-		setenv(name, "1", 0);
-#endif
-	}
+	set_env_default("GGML_VK_DISABLE_F16");
+	set_env_default("GGML_VK_DISABLE_COOPMAT");
 }
 
 inline ggml_backend_dev_t vulkan_device(int gpu)
@@ -46,7 +51,15 @@ inline ggml_backend_dev_t vulkan_device(int gpu)
 	{
 		die("--gpu %d out of range, %zu Vulkan device(s)", gpu, n);
 	}
-	return ggml_backend_reg_dev_get(reg, (size_t) gpu);
+	ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, (size_t) gpu);
+	// ggml's "flip" flash-attention shader for AMD (llama.cpp #31323) costs the NAR
+	// 3-6 dB against an exact render, for ~10 % of its time (src/STATUS_NAR_PERF.md
+	// §9). ggml reads the switch at the first flash attention.
+	if (strstr(ggml_backend_dev_description(dev), "AMD") != nullptr)
+	{
+		set_env_default("GGML_VK_DISABLE_FA_FLIP");
+	}
+	return dev;
 }
 
 // The raw-ggml stages' backend. `threads` > 0 is passed on where the backend

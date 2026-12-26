@@ -36,9 +36,11 @@ has the lineage.
 ## Quick start
 
 From a fresh clone to a FLAC. Needs libFLAC 1.5 (`pkg-config flac`), a Vulkan
-driver + `glslc`; libopusenc is optional and adds `.opus` output. No PyTorch (or
-any Python) is needed to build, convert or render; the few optional helper
-scripts that are Python need only numpy.
+driver with the Vulkan headers and loader, CMake 3.22.1+ and Python 3 (ggml builds
+its shader compiler, Shaderc, from source and downloads it on the first build);
+libopusenc is optional and adds `.opus` output. No PyTorch, and no Python at all
+to convert or render; the few optional helper scripts that are Python need only
+numpy.
 All paths below are relative to the repo root.
 
 **Tested on** one box only: Slackware64-current (Linux), an AMD Radeon RX 7900

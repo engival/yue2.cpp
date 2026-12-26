@@ -28,7 +28,7 @@ Releases are built by GitHub Actions from a tag; nothing is uploaded by hand.
    (`git push origin :refs/tags/v0.1.0`) and push it again.
 
 Each archive holds the `yue2` binary, `LICENSE`, `NOTICE.md`, `licenses/`
-(libFLAC, and on Windows libogg) and `README-QUICKSTART.txt` (from
+(libFLAC, Shaderc, glslang, SPIRV-Tools, SPIRV-Headers, and on Windows libogg) and `README-QUICKSTART.txt` (from
 `.github/release/`, `@VERSION@` replaced by the tag). The Windows zip also carries
 the vcpkg DLLs `yue2.exe` imports (FLAC, ogg); `vulkan-1.dll` and the MSVC
 runtime come from the user's system.
