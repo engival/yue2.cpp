@@ -116,6 +116,11 @@ static const int    GUIDANCE_MAX_OFFSET = 1000000;
 // "score_tempo", quarter notes per minute (SPEC_NEGATIVE §10.2).
 static const double SCORE_TEMPO_MIN = 20.0;
 static const double SCORE_TEMPO_MAX = 300.0;
+// --stop-runaway: a score is stuck after this many Vocal bars in a row without a
+// note, or at this share of the score's token limit.
+const int RUNAWAY_BARS    = 50;
+const int RUNAWAY_PERCENT = 95;
+
 // "score_temperature" (SPEC_NEGATIVE §12): above this the score is noise.
 static const double SCORE_TEMPERATURE_MAX = 2.0;
 
@@ -616,6 +621,91 @@ static std::string strip_line(const std::string & line)
 		out.push_back(c);
 	}
 	return out;
+}
+
+static size_t bar_line_at(const std::string & s, size_t i);
+
+// The Vocal voice of a score so far: its bars, and how many of the last ones in a
+// row hold no note. `Zn` is n bars. What --stop-runaway watches.
+struct VocalBars
+{
+	int bars   = 0;
+	int unsung = 0;
+};
+
+static VocalBars vocal_bars(const std::string & score)
+{
+	VocalBars   out;
+	bool        vocal = false;
+	size_t      at    = 0;
+	while (at < score.size())
+	{
+		const size_t      nl   = std::min(score.find('\n', at), score.size());
+		const std::string line = score.substr(at, nl - at);
+		at = nl + 1;
+		if (line.compare(0, 2, "V:") == 0)
+		{
+			const size_t name = line.find_first_not_of(" \t", 2);
+			vocal = name != std::string::npos && line.compare(name, 5, "Vocal") == 0;
+			continue;
+		}
+		if (!vocal || !is_body_line(line))
+		{
+			continue;
+		}
+
+		const std::string s     = strip_line(line);
+		int               rests = 0;       // bars the one being read is worth if nothing is sung
+		bool              sung  = false;
+		size_t            i     = 0;
+		while (i <= s.size())
+		{
+			const size_t bl = i < s.size() ? bar_line_at(s, i) : 1;
+			if (bl > 0)
+			{
+				out.bars   += sung ? 1 : rests;
+				out.unsung  = sung ? 0 : out.unsung + rests;
+				rests = 0;
+				sung  = false;
+				i += bl;
+				continue;
+			}
+			const char c = s[i++];
+			if (is_note_letter(c))
+			{
+				sung = true;
+			} else if (c == 'z' || c == 'x') {
+				rests = std::max(rests, 1);
+			} else if (c == 'Z' || c == 'X') {
+				int n = 0;
+				while (i < s.size() && isdigit((unsigned char) s[i]) && n < 100000)
+				{
+					n = n * 10 + (s[i++] - '0');
+				}
+				rests += std::max(n, 1);
+			}
+		}
+	}
+	return out;
+}
+
+// Whether the lyrics hold anything to sing besides [section] labels: a song that
+// is meant to be instrumental has a Vocal voice of rests and is not stuck.
+static bool has_words(const std::string & lyrics)
+{
+	bool label = false;
+	for (const char c : lyrics)
+	{
+		if (c == '[')
+		{
+			label = true;
+		} else if (c == ']' || c == '\n') {
+			label = false;
+		} else if (!label && (isalnum((unsigned char) c) || (unsigned char) c >= 0x80)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // The length of the bar line at `i`, or 0. `|`, `||`, `|]`, `[|`, `|:`, `:|` and
@@ -2463,7 +2553,19 @@ struct Artifacts
 	// null unless --draft-trace: written as draft_trace.npy, a diagnostic like
 	// the guidance trace (SPEC_DRAFT §5).
 	const std::vector<float> *         draft_trace = nullptr;
+	// null unless --stop-runaway cut the score: there is no semantic phase then.
+	const Runaway *                    runaway = nullptr;
 };
+
+static json json_runaway(const Runaway & r)
+{
+	json out = json::object();
+	out["trigger"]     = r.trigger;
+	out["tokens"]      = r.tokens;
+	out["vocal_bars"]  = r.bars;
+	out["unsung_bars"] = r.unsung;
+	return out;
+}
 
 static void write_artifacts(const Artifacts & a)
 {
@@ -2534,7 +2636,13 @@ static void write_artifacts(const Artifacts & a)
 	}
 	save_i32_or_die(dir + "abc_tokens.npy", std::vector<int32_t>(a.abc_ids.begin(), a.abc_ids.end()));
 	save_i32_or_die(dir + "prefix.npy",     std::vector<int32_t>(a.prefix_sem.begin(), a.prefix_sem.end()));
-	save_i32_or_die(dir + "semantic.npy",   a.codes);
+	if (a.runaway == nullptr)
+	{
+		save_i32_or_die(dir + "semantic.npy", a.codes);
+	} else {
+		// An earlier run's would pass for this score's.
+		std::filesystem::remove(dir + "semantic.npy", ec);
+	}
 	if (a.negative != nullptr)
 	{
 		save_i32_or_die(dir + "negative_prefix.npy",
@@ -2551,6 +2659,10 @@ static void write_artifacts(const Artifacts & a)
 		plan["prefix"]    = json_int_array(a.prefix_sem);
 		plan["abc_ids"]   = json_int_array(a.abc_ids);
 		plan["abc"]       = a.have_abc_text ? json(a.abc_text) : json(nullptr);
+		if (a.runaway != nullptr)
+		{
+			plan["runaway"] = json_runaway(*a.runaway);
+		}
 		if (a.guidance != nullptr)
 		{
 			plan["guidance"] = json_guidance(*a.guidance);
@@ -4192,6 +4304,7 @@ struct JobState
 	// the song, so it writes no artifacts directory of its own.
 	bool                     no_files = false;
 
+	Runaway                  runaway;        // set when --stop-runaway cut the score
 	GenStats                 st_abc;
 	GenStats                 st_sem;
 	bool                     ok    = true;   // false once the job is rejected
@@ -4337,6 +4450,8 @@ struct Runner
 	bool      verify   = false;
 	long long verified = 0;
 
+	bool      stop_runaway = false;   // --stop-runaway
+
 	// --guidance-trace: the two distributions a traced step compares, kept here
 	// so that tracing a step allocates nothing after the first one.
 	std::vector<double> trace_p;
@@ -4369,6 +4484,7 @@ struct Runner
 	llama_token sample(Seq & q, const float * logits);
 	void        apply(Seq & q, llama_token token);
 	void        draw(Seq & q);
+	bool        runaway(Seq & q, llama_token token);
 
 	// Guidance (SPEC_GUIDANCE §4.2, §4.3). Everything below returns at once for
 	// a job with no plan.
@@ -5152,6 +5268,35 @@ void Runner::trace_step(Seq & q, const float * primary, llama_token token)
 	(abc ? js.trace_abc_seconds : js.trace_seconds) += now_seconds() - t0;
 }
 
+// --stop-runaway, asked after each score token: is this score stuck? Yes when the
+// Vocal voice has gone RUNAWAY_BARS bars without a note, which is looked at as each
+// line ends, or when the score has all but spent its token limit without ending.
+bool Runner::runaway(Seq & q, llama_token token)
+{
+	JobState & js = (*states)[q.job];
+	if (!stop_runaway)
+	{
+		return false;
+	}
+	const bool spent = (long long) q.step * 100 >= (long long) s_abc.max_tokens * RUNAWAY_PERCENT;
+	if (!spent && token_text(vocab, token).find('\n') == std::string::npos)
+	{
+		return false;
+	}
+	const VocalBars all = vocal_bars(q.tpl_cont ? js.tpl_text + detokenize(vocab, q.hole_ids)
+	                                            : detokenize(vocab, q.history));
+	// Past %%yue2-continue only the model's own bars count, not a rest it was given.
+	const int       own = all.bars - (q.tpl_cont ? vocal_bars(js.tpl_text).bars : 0);
+	if (!spent && (std::min(all.unsung, own) < RUNAWAY_BARS || !has_words(js.req.lyrics)))
+	{
+		return false;
+	}
+	js.runaway.trigger = spent ? "tokens" : "unsung_bars";
+	js.runaway.bars    = all.bars;
+	js.runaway.unsung  = all.unsung;
+	return true;
+}
+
 void Runner::apply(Seq & q, llama_token token)
 {
 	if (q.in_hole)
@@ -5182,7 +5327,7 @@ void Runner::apply(Seq & q, llama_token token)
 		// The end token is never part of the output (stage_ar.cpp's generate()).
 		q.history.push_back(token);
 		q.step++;
-		if (q.step < s.max_tokens)
+		if (q.step < s.max_tokens && !(abc && runaway(q, token)))
 		{
 			q.next = token;
 			// The score clock, and the cut when the line this token closed is a
@@ -5248,6 +5393,13 @@ void Runner::apply(Seq & q, llama_token token)
 	if (!js.sections.empty())
 	{
 		sections_compile(js);
+	}
+
+	if (!js.runaway.trigger.empty())
+	{
+		q.history.clear();
+		finish_job(q);
+		return;
 	}
 
 	q.phase    = PHASE_SEM;
@@ -5795,6 +5947,11 @@ void Runner::continue_token(Seq & q, llama_token token)
 	q.hole_ids.push_back(token);
 	q.history.push_back(token);
 
+	if (runaway(q, token))
+	{
+		finish_continue(q, "runaway score");
+		return;
+	}
 	if (q.step >= s_abc.max_tokens)
 	{
 		finish_continue(q, "the job's sampled-token cap is spent");
@@ -5883,6 +6040,13 @@ void Runner::template_done(Seq & q)
 	{
 		die("%ssemantic prefix %zu + max_tokens %d exceeds the allocated %u-token context",
 		    js.tag.c_str(), js.prefix_sem.size(), s_sem.max_tokens, n_ctx_seq);
+	}
+
+	if (!js.runaway.trigger.empty())
+	{
+		q.history.clear();
+		finish_job(q);
+		return;
 	}
 
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
@@ -6352,12 +6516,21 @@ void Runner::draft_round(Seq & q)
 	st.draft_seconds += now_seconds() - t3;
 }
 
+// The song's tokens are complete, or its score was stopped as a runaway: then
+// `history` is empty and only the score is kept.
 void Runner::finish_job(Seq & q)
 {
-	JobState & js = (*states)[q.job];
-	printf("%ssemantic: %d tokens in %.2f s = %.2f tok/s%s\n", js.tag.c_str(),
-	       js.st_sem.output_tokens, js.st_sem.seconds, js.st_sem.output_tps,
-	       js.st_sem.truncated ? " (TRUNCATED)" : "");
+	JobState & js      = (*states)[q.job];
+	const bool stopped = !js.runaway.trigger.empty();
+	if (stopped)
+	{
+		js.runaway.tokens = (int) js.abc_ids.size();
+		printf("%s%s\n", js.tag.c_str(), js.runaway.describe().c_str());
+	} else {
+		printf("%ssemantic: %d tokens in %.2f s = %.2f tok/s%s\n", js.tag.c_str(),
+		       js.st_sem.output_tokens, js.st_sem.seconds, js.st_sem.output_tps,
+		       js.st_sem.truncated ? " (TRUNCATED)" : "");
+	}
 
 	std::vector<int32_t> codes;
 	codes.reserve(q.history.size());
@@ -6435,6 +6608,7 @@ void Runner::finish_job(Seq & q)
 		a.trace_abc     = (*jobs)[q.job].trace && score_guided(js.req) ? &js.trace_abc : nullptr;
 		a.negative      = js.negative_prefix.empty() ? nullptr : &js.negative_prefix;
 		a.draft_trace   = draft != nullptr && dp.trace && !dp.extract_only ? &js.draft_trace : nullptr;
+		a.runaway       = stopped ? &js.runaway : nullptr;
 		write_artifacts(a);
 		printf("%sartifacts: %s (abc %zu ids, semantic %zu codes)\n", js.tag.c_str(),
 		       (*jobs)[q.job].artifacts.c_str(), js.abc_ids.size(), codes.size());
@@ -6482,7 +6656,9 @@ void Runner::finish_job(Seq & q)
 	r.score_key       = js.req.score_key;
 	r.score_temperature = js.req.score_temperature;
 	r.card        = card;
-	r.ok          = true;
+	r.ok          = !stopped;
+	r.error       = stopped ? js.runaway.describe() : "";
+	r.runaway     = js.runaway;
 	r.is_template = js.is_template;
 	r.tpl         = js.tpl;
 	r.parallel    = parallel;
@@ -7320,6 +7496,7 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	r.n_streams = n_streams;
 	r.card      = card;
 	r.verify    = p.verify_sampler;
+	r.stop_runaway = p.stop_runaway;
 	r.jobs      = &jobs;
 	r.states    = &states;
 	r.results   = &results;
@@ -7493,6 +7670,7 @@ static ArResult handover_render(const ArBatchParams & p, const ArJob & job,
 	ArBatchParams sub = p;
 	sub.parallel      = 1;
 	sub.max_semantic  = max_semantic;
+	sub.stop_runaway  = false;     // a take without tokens is nothing to hand over
 
 	std::vector<ArJob>    jobs(1, job);
 	std::vector<JobState> states(1);
@@ -8004,13 +8182,20 @@ static void usage(const char * argv0)
 	        "        [--seed N] [--cot full|melody|off] [--gpu N] [--cpu]\n"
 	        "        [--threads N] [--dump-logits FILE.npy] [--greedy]\n"
 	        "        [--max-abc N] [--max-semantic N] [--continue-on-error]\n"
-	        "        [--verify-sampler] [--guidance-trace]\n"
+	        "        [--verify-sampler] [--guidance-trace] [--stop-runaway]\n"
 	        "        [--prefix-only]   the request carries its \"abc\": write prefix.npy, decode nothing\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]\n", argv0, argv0);
 }
 
 } // namespace
+
+std::string Runaway::describe() const
+{
+	return strf("runaway score: stopped at %d tokens, %s. Score kept, no audio", tokens,
+	            trigger == "tokens" ? "close to the token limit without an end"
+	            : strf("the last %d of its %d Vocal bars have no note", unsung, bars).c_str());
+}
 
 std::string load_jobs_file(const std::string & path, bool need_out, std::vector<ArJob> & jobs)
 {
@@ -8157,6 +8342,8 @@ ArParams parse_ar_args(const char * argv0, int argc, char ** argv)
 			p.continue_on_error = true;
 		} else if (a == "--verify-sampler") {
 			p.verify_sampler = true;
+		} else if (a == "--stop-runaway") {
+			p.stop_runaway = true;
 		} else if (a == "--guidance-trace") {
 			p.guidance_trace = true;
 		} else if (a == "--prefix-only") {
@@ -8479,6 +8666,7 @@ int run_ar(const ArParams & p, ArResult * out)
 	bp.continue_on_error = p.continue_on_error;
 	bp.verify_sampler    = p.verify_sampler;
 	bp.prefix_only       = p.prefix_only;
+	bp.stop_runaway      = p.stop_runaway;
 	bp.draft             = p.draft;
 
 	std::vector<ArJob> jobs;

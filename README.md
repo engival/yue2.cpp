@@ -722,6 +722,23 @@ a pipe sees all of this as it happens. `--continue-on-error` turns a bad request
 a failed VAE into a recorded failure and a non-zero exit instead of stopping the
 batch; anything else (including a NAR failure) is still fatal.
 
+**Stuck scores.** Now and then the model's score never ends: it writes bars of rest, or
+the same few bars, until `--max-abc` cuts it off, and the audio made from it is not worth
+the time. `--stop-runaway` (`song`, `batch`, `ar`; off by default) stops such a score when
+
+- its Vocal voice has gone 50 bars in a row without a note (not checked when the lyrics
+  hold nothing but `[section]` labels, i.e. the song is meant to be instrumental), or
+- it has used 95 % of `--max-abc` (default 4096) without ending.
+
+The song gets no semantic tokens and no audio; its `score.abc`, `abc_tokens.npy` and
+requests stay in the artifacts directory (without one, the score goes to
+`OUT.runaway.abc`), and the rest of a batch goes on. `result.json` and the `--summary`
+entry say `"status": "runaway_score"`, with the trigger and the bar and token counts, and
+the exit code is 1, as for any song that did not render. The same seed gets stuck again:
+use another one, or a higher `score_temperature`. To render it anyway, leave the flag out,
+or give the kept score back as the request's `"abc"`. A long instrumental stretch at
+the end of a finished song can trip the first rule. It is not applied to a `handover`.
+
 `yue2 ar -m AR.gguf --requests jobs.json` is the same list for the AR stage
 alone, for a caller that runs the NAR and VAE elsewhere; there `out` is ignored
 and `artifacts` is required.

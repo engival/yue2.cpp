@@ -40,6 +40,7 @@ struct ArParams
 	int         max_semantic = 0;
 	bool        continue_on_error = false;
 	bool        verify_sampler    = false;   // run the frozen stage-5 sampler beside the new one
+	bool        stop_runaway      = false;   // --stop-runaway: see Runaway
 	bool        prefix_only       = false;   // tokenize request + given abc, write prefix.npy, decode nothing
 	bool        guidance_trace    = false;   // --guidance-trace: DIR/guidance_trace.npy, diagnostics only
 	DraftParams draft;
@@ -77,9 +78,11 @@ struct ArBatchParams
 	bool        continue_on_error = false;
 	bool        verify_sampler    = false;   // SPEC_SAMPLER.md §4
 	bool        prefix_only       = false;
+	bool        stop_runaway      = false;   // --stop-runaway: see Runaway
 	DraftParams draft;
 	// Called from the decode loop as each song finishes, with its index: its
 	// result is filled in and its artifacts are on disk, the others still decode.
+	// A song stopped as a runaway score comes here too, with ok == false.
 	std::function<void(size_t)> on_job;
 };
 
@@ -136,6 +139,18 @@ struct TemplateStats
 	int chord_lines    = 0;   // of the holes, the ones a %%yue2-chords directive opened
 };
 
+// --stop-runaway: why a score was cut off as stuck. Such a song keeps its score
+// and has no semantic tokens (SPEC_BATCH §3.5).
+struct Runaway
+{
+	std::string trigger;        // "" = it was not, else "unsung_bars" or "tokens"
+	int         tokens    = 0;  // of score, when it was stopped
+	int         bars      = 0;  // the Vocal voice's, up to there
+	int         unsung    = 0;  // of those, how many at the end hold no note
+
+	std::string describe() const;
+};
+
 // What `yue2 song` needs from the AR stage without re-reading the artifacts.
 struct ArResult
 {
@@ -155,6 +170,7 @@ struct ArResult
 	std::string          card;          // ggml device description
 	bool                 ok        = false;   // false until the job's artifacts are on disk
 	std::string          error;               // why not, when ok == false
+	Runaway              runaway;             // and whether that was --stop-runaway
 	bool                 is_template = false; // the request carried an "abc_template"
 	TemplateStats        tpl;
 	int                  parallel  = 1;       // how this song was decoded — see SPEC_BATCH §6

@@ -149,7 +149,7 @@ void usage(const char * argv0)
 	        "        [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--noise FILE] [--steps 16]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
-	        "        [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
+	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]\n", argv0);
 }
@@ -162,7 +162,7 @@ void usage_batch(const char * argv0)
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
-	        "        [--continue-on-error] [--guidance-trace] [--no-tags]\n"
+	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
 	        "        [--opus-bitrate 160]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]   --draft needs --parallel 1\n"
@@ -542,6 +542,8 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.nar_f32 = true;
 		} else if (a == "--nar-lora") {
 			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
+		} else if (a == "--stop-runaway") {
+			p.stop_runaway = true;
 		} else if (a == "--guidance-trace") {
 			p.guidance_trace = true;
 		} else if (a == "--no-tags") {
@@ -633,6 +635,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.continue_on_error = true;
 		} else if (a == "--ar-only") {
 			p.ar_only = true;
+		} else if (a == "--stop-runaway") {
+			p.stop_runaway = true;
 		} else if (a == "--guidance-trace") {
 			p.guidance_trace = true;
 		} else if (a == "--no-tags") {
@@ -947,6 +951,38 @@ void write_handoff(const ArJob & job, const ArResult & ar, const json & draft,
 	printf("ready:   %zu frames %s\n", ar.codes.size(), job.artifacts.c_str());
 }
 
+json json_runaway(const Runaway & r)
+{
+	json out = json::object();
+	out["trigger"]     = r.trigger;
+	out["tokens"]      = r.tokens;
+	out["vocal_bars"]  = r.bars;
+	out["unsung_bars"] = r.unsung;
+	return out;
+}
+
+// What a song --stop-runaway cut leaves besides the score: SPEC_BATCH §3.5.
+void write_stopped(const ArJob & job, const ArResult & ar, const std::string & as_given)
+{
+	const std::string dir = job.artifacts + "/";
+	std::error_code   ec;
+	// A full render writes these over an earlier one's; here they would pass for this score's.
+	for (const char * name : { "latent.npy", "nar_noise.npy", "config.json" })
+	{
+		std::filesystem::remove(dir + name, ec);
+	}
+	write_file_or_die(dir + "ar_request.json", as_given);
+
+	json out = json::object();
+	out["status"]    = "runaway_score";
+	out["runaway"]   = json_runaway(ar.runaway);
+	out["truncated"] = { { "abc", true }, { "semantic", false } };
+	out["timing"]    = { { "abc", json_timing(ar.abc) } };
+	out["batch"]     = { { "parallel", ar.parallel }, { "slot", ar.slot }, { "jobs", ar.batch_jobs } };
+	write_file_or_die(dir + "result.json", dump_py(out));
+	printf("stopped: %d tokens %s\n", ar.runaway.tokens, job.artifacts.c_str());
+}
+
 struct Handoff
 {
 	ArResult    ar;
@@ -1108,6 +1144,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	ar_params.max_semantic      = p.max_semantic;
 	ar_params.continue_on_error = p.continue_on_error;
 	ar_params.draft             = p.draft;
+	ar_params.stop_runaway      = p.stop_runaway;
 
 	// A bad "tags" block is a request error, so it is one before anything renders.
 	std::vector<flac::Tags> tags(jobs.size());
@@ -1143,14 +1180,24 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	std::vector<ArResult> ar(jobs.size());
 	// The draft head's, for every config.json.
 	const std::string draft_sha = p.draft.file.empty() ? "" : sha256_file_hex(p.draft.file);
-	if (p.ar_only)
+	ar_params.on_job = [&](size_t k)
 	{
-		ar_params.on_job = [&](size_t k)
+		if (!ar[k].ok)
 		{
+			write_stopped(jobs[k], ar[k], as_given[k]);
+			if (temp_dir[k])
+			{
+				// Its artifacts directory goes with this process, the score must not.
+				const std::string kept = jobs[k].out + ".runaway.abc";
+				std::filesystem::copy_file(jobs[k].artifacts + "/score.abc", kept,
+					std::filesystem::copy_options::overwrite_existing);
+				printf("score:   %s\n", kept.c_str());
+			}
+		} else if (p.ar_only) {
 			write_handoff(jobs[k], ar[k], json_draft(p.draft, draft_sha, ar[k].draft_type),
 				device_name(p), as_given[k], now_seconds() - t_batch0);
-		};
-	}
+		}
+	};
 	run_ar_batch(ar_params, jobs, ar);
 
 	// ---- NAR + VAE, per job, in file order ---------------------------------
@@ -1169,8 +1216,13 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 		entry["out"]   = job.out;
 		if (!ar[k].ok)
 		{
-			entry["status"] = "error";
+			const bool stopped = !ar[k].runaway.trigger.empty();
+			entry["status"] = stopped ? "runaway_score" : "error";
 			entry["error"]  = ar[k].error;
+			if (stopped)
+			{
+				entry["runaway"] = json_runaway(ar[k].runaway);
+			}
 			summary.push_back(entry);
 			failed++;
 			continue;
@@ -1336,6 +1388,7 @@ int run_song(const SongParams & p)
 	bp.no_tags   = p.no_tags;
 	bp.opus_bitrate = p.opus_bitrate;
 	bp.draft     = p.draft;
+	bp.stop_runaway = p.stop_runaway;
 
 	ArJob job;
 	job.request_path = p.request_path;

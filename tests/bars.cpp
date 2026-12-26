@@ -31,6 +31,28 @@ struct BarCase
 	const char * why;
 };
 
+// The Vocal voice --stop-runaway watches: bars, and how many at the end have no note.
+struct VocalCase
+{
+	const char * score;
+	int          bars;
+	int          unsung;
+	const char * why;
+};
+
+const VocalCase VOCAL_CASES[] =
+{
+	{ "",                                                     0,  0, "nothing yet" },
+	{ "V: Vocal clef=treble\nV: Ins clef=treble\nK:C\n",      0,  0, "the header declares voices" },
+	{ "V: Vocal\nz16|\"Cm\"z16|Z4|\n",                         6,  6, "z bars, chord symbols and Zn" },
+	{ "V: Vocal\nC4z4|z8|\nV: Ins\nC8|C8|\nV: Vocal\nZ|\n",  3,  2, "the other voice is not singing" },
+	{ "V: Vocal\nZ40|\nV: Vocal\nz8|z4C4|\n",                42,  0, "one note ends the run" },
+	{ "V: Vocal\n% bridge\nw: la\nZ2|\n",                    2,  2, "labels and words are not bars" },
+	{ "V: Vocal\nC8|\"Dm\"z8|z8",                             3,  2, "a bar still open at the end" },
+	{ "V: Ins\nZ60|\n",                                       0,  0, "a silent instrument is no reason" },
+	{ "V: Vocal\n^c2_B2|[K:G]z4|\n",                          2,  1, "accidentals, inline fields" },
+};
+
 // The meters are the ones the cases are written against: 4/4 with L:1/32 is what
 // the reference model emits, 4/4 with L:1/4 keeps the length arithmetic readable.
 const BarCase BAR_CASES[] =
@@ -234,6 +256,17 @@ int main(int argc, char ** argv)
 		      strf("%zu segments, %d holes, first hole bars=%d", segs.size(), holes, bars0),
 		      strf("%d segments, %d holes, first hole bars=%d", c.segs, c.holes, c.bars0));
 	}
+
+	for (size_t i = 0; i < sizeof(VOCAL_CASES) / sizeof(VOCAL_CASES[0]); i++)
+	{
+		const VocalCase & c   = VOCAL_CASES[i];
+		const VocalBars   got = vocal_bars(c.score);
+		check(got.bars == c.bars && got.unsung == c.unsung, c.why,
+		      strf("%d bars, %d unsung", got.bars, got.unsung),
+		      strf("%d bars, %d unsung", c.bars, c.unsung));
+	}
+	check(has_words("[Verse]\nHello") && has_words("\xc3\xa9t\xc3\xa9"), "has_words", "false", "true");
+	check(!has_words("") && !has_words("[Intro]\n\n[Guitar solo]\n..."), "has_words", "true", "false");
 
 	printf("%s: %d cases, %d failures\n", failures == 0 ? "PASS" : "FAIL", checked, failures);
 	return failures == 0 ? 0 : 1;

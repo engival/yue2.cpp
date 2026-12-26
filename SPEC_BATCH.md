@@ -118,6 +118,34 @@ offered: `--nar-f32` is per process (Vulkan env), the rest would only add
 surface. Per-job `seed`/`noise`/`artifacts` cover what actually differs between
 songs.
 
+### 3.5 `--stop-runaway`
+
+`yue2 song|batch|ar`, off by default; without it nothing changes. After each score token
+the runner asks whether the score is stuck (`Runner::runaway`):
+
+- `unsung_bars`: as a line ends, the Vocal voice's last `RUNAWAY_BARS` (50) bars hold no
+  note. `Zn` counts as n. Skipped when the lyrics have no words outside `[...]`.
+- `tokens`: `RUNAWAY_PERCENT` (95) of `--max-abc` is spent, whatever the lyrics.
+
+It covers the plain score phase and the free tail after `%%yue2-continue`, where only the
+bars the model wrote count; template holes have budgets of their own. A handover ignores
+the flag: a take without tokens is nothing to hand over.
+
+A stopped song frees its slot as a finished one does and reaches `on_job` with
+`ok == false` and `ArResult::runaway` set. Its artifacts are the usual ones minus
+`semantic.npy`; `plan.json` gains `"runaway"`. `batch` and `song` add `ar_request.json` and
+
+    result.json: {"status": "runaway_score", "runaway": {"trigger", "tokens",
+                  "vocal_bars", "unsung_bars"}, "truncated", "timing", "batch"}
+
+remove an earlier render's `semantic.npy`, `latent.npy`, `nar_noise.npy` and `config.json`
+from the directory, and print `stopped: <tokens> tokens <artifacts dir>` unprefixed. The
+summary entry has the same `status` and `runaway`, plus `error` with the log's sentence.
+
+Measured on 726 earlier takes at the 4096 default: of 12 scores cut by the limit, 7 trip
+the bar rule before it and an 8th on the line the cut interrupted; of 714 that ended by
+themselves, one does (69 bars). Three of those 714 were longer than 95 % of 4096.
+
 ## 4. Program design (decided — report if it breaks)
 
 ### 4.1 Layout

@@ -16,6 +16,8 @@ second half itself.
   `semantic.npy`: seed, phase timings, guidance and template stats, AR device, the job's
   `noise` path, and `frames`, for a driver that resumes. It is private to one version of
   the binary.
+- With `--stop-runaway`, a song whose score was stopped prints `stopped: <tokens> tokens
+  <artifacts dir>` instead and leaves no `ar_handoff.json` (SPEC_BATCH §3.5).
 - `--summary` reports `"status": "tokens"` for such a song.
 - Any `yue2 batch` removes a stale `ar_handoff.json` from its jobs' directories first.
 
