@@ -816,6 +816,51 @@ the public `llama.h`). Configure with `-DYUE2_EAGLE3=OFF` to build without it,
 e.g. after a llama.cpp bump that breaks that API: the `--draft*` flags still
 parse, and `--draft` exits with `built without EAGLE-3 support`.
 
+## Lyric and score cursors
+
+Two attention heads of the AR point at what it is doing: layer 14, head 10 at the
+lyric word being sung (about 0.2 s ahead of the voice), layer 10, head 3 at the
+note of the score being played (about 0.25 s ahead of the sound). Every song with
+an artifacts directory gets both, per frame:
+
+- `cursor_trace.npy`: float32, one row per frame of `semantic.npy`, 25 a second:
+
+  | column | |
+  |---|---|
+  | 0 `word`, 1 `line` | the word most attended to, and its line |
+  | 2 `lyric_mass` | the head's attention on the lyrics: about 0.5-1 while a word is sung, 0.05-0.2 in a rest, where `word` is only where the head is parked |
+  | 3 `lyric_peak`, 4 `lyric_token` | the strongest lyric token's weight and index |
+  | 5 `note` | the note or rest of the score |
+  | 6 `score_mass`, 7 `score_peak`, 8 `score_token` | the same three for the score |
+
+  An index is −1 where there is nothing to point at (no words, `"cot": "off"`).
+- `cursor_map.json`: what the indices count. `words` is `[text, line]`, `lines` the
+  lines' text, `notes` `[text, voice, byte offset in score.abc]`, and
+  `score_token_byte` the byte offset of every score token.
+
+Which word and note is at 1:00:
+
+```python
+import json, numpy as np
+t, m = np.load("cursor_trace.npy"), json.load(open("cursor_map.json"))
+r = t[60 * m["frame_rate"]]
+print(m["words"][int(r[0])], m["notes"][int(r[5])])
+```
+
+The trace is made after the song's tokens are finished, by one pass of them through
+the first 15 layers, so it changes nothing in the song and works with guidance,
+`--draft` and `semantic_keep`. @COST@ `--no-cursor-trace` turns it
+off. A `handover` song, which is joined from several takes, gets none.
+
+`--live-cursor` (`song`, `batch`, `ar`; not with `--draft`) shows the word while the
+song is being written: one status line on a terminal's stderr with the lyric line,
+the word highlighted and the song time. Between lines it is dimmed, with the word
+the head is parked on underlined. `--live-cursor=plain` prints a line per word
+change instead, for logs. It shows the first song of a batch that is in its
+semantic phase. This one does read the head at every step@LIVE@.
+
+Words are runs of `[A-Za-z0-9']`: lyrics in other scripts get no words.
+
 ## Decode
 
 ```bash

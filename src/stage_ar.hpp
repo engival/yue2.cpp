@@ -43,6 +43,8 @@ struct ArParams
 	bool        stop_runaway      = false;   // --stop-runaway: see Runaway
 	bool        prefix_only       = false;   // tokenize request + given abc, write prefix.npy, decode nothing
 	bool        guidance_trace    = false;   // --guidance-trace: DIR/guidance_trace.npy, diagnostics only
+	bool        cursor_trace      = true;    // --no-cursor-trace: no DIR/cursor_trace.npy, cursor_map.json
+	int         live_cursor       = 0;       // --live-cursor: a CursorMode (lyric_cursor.hpp)
 	DraftParams draft;
 };
 
@@ -61,6 +63,8 @@ struct ArJob
 	// directory: a job that has none (a `yue2 song` without --artifacts) traces
 	// nothing. Never a key of a `--jobs` file; the command line sets it.
 	bool        trace    = false;
+	// The same rule for cursor_trace.npy, which is on unless --no-cursor-trace.
+	bool        cursor   = false;
 };
 
 // What the AR decode loop needs for a whole batch. Per-job overrides are in ArJob.
@@ -79,6 +83,7 @@ struct ArBatchParams
 	bool        verify_sampler    = false;   // SPEC_SAMPLER.md §4
 	bool        prefix_only       = false;
 	bool        stop_runaway      = false;   // --stop-runaway: see Runaway
+	int         live_cursor       = 0;       // --live-cursor: a CursorMode (lyric_cursor.hpp)
 	DraftParams draft;
 	// Called from the decode loop as each song finishes, with its index: its
 	// result is filled in and its artifacts are on disk, the others still decode.

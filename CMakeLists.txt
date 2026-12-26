@@ -66,6 +66,8 @@ yue2_add_opus(yue2-vae)
 option(YUE2_EAGLE3 "EAGLE-3 speculative decoding (--draft); uses llama.cpp's experimental llama-ext.h" ON)
 message(STATUS "yue2: EAGLE-3 speculative decoding (--draft) ${YUE2_EAGLE3}")
 function(yue2_add_draft target)
+	# The live lyric cursor (--live-cursor) goes wherever src/stage_ar.cpp does.
+	target_sources(${target} PRIVATE src/lyric_cursor.cpp)
 	if(YUE2_EAGLE3)
 		target_sources(${target} PRIVATE src/draft_eagle3.cpp)
 		target_include_directories(${target} SYSTEM PRIVATE llama.cpp/src)

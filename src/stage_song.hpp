@@ -27,9 +27,11 @@ struct SongParams
 	uint64_t    seed     = 0;
 	bool        nar_f32  = false;
 	bool        guidance_trace = false;   // --guidance-trace, needs --artifacts to land in
+	bool        cursor_trace = true;      // --no-cursor-trace: no cursor_trace.npy in the artifacts
 	bool        no_tags  = false;   // --no-tags: the FLAC carries no Vorbis comments
 	int         opus_bitrate = opus::BITRATE_DEFAULT;   // --opus-bitrate, kbit/s, for an .opus --out
 	std::vector<lora::Spec> nar_lora;   // --nar-lora, a property of the model, not of a request
+	int         live_cursor = 0;        // --live-cursor[=tty|plain], a CursorMode
 	DraftParams draft;                  // --draft*, SPEC_DRAFT §5
 	bool        stop_runaway = false;   // --stop-runaway: a stuck score ends the song, SPEC_BATCH §3.5
 };
@@ -58,9 +60,11 @@ struct BatchParams
 	bool        stop_runaway = false;   // --stop-runaway: a stuck score ends its song, SPEC_BATCH §3.5
 	bool        ar_only  = false;   // --ar-only: stop at the tokens, `yue2 render` does the rest
 	bool        guidance_trace = false;   // per job: only one with its own artifacts traces
+	bool        cursor_trace = true;      // --no-cursor-trace: no cursor_trace.npy in the artifacts
 	bool        no_tags  = false;
 	int         opus_bitrate = opus::BITRATE_DEFAULT;
 	std::vector<lora::Spec> nar_lora;
+	int         live_cursor = 0;
 	DraftParams draft;
 };
 
