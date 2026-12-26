@@ -190,7 +190,7 @@ ArParams parse_ar_args(const char * argv0, int argc, char ** argv);
 // them (i is advanced past its value). check_draft_args settles the values once
 // the whole command line is read.
 bool parse_draft_arg(const std::string & a, int argc, char ** argv, int & i, DraftParams & d);
-void check_draft_args(const DraftParams & d);
+void check_draft_args(const DraftParams & d, int live_cursor);
 
 // Reads a `--jobs` / `--requests` JSON array into `jobs`. `need_out` picks which
 // per-job path is required: the FLAC for `yue2 batch`, the artifacts directory

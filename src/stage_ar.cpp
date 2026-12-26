@@ -2218,6 +2218,16 @@ static void batch_add(llama_batch & b, llama_token id, llama_pos pos, int slot, 
 // --live-cursor: the capture on the batch context, null without the flag. Every
 // llama_decode on that context but a replay arms it first (lyric_cursor.hpp).
 static LyricCursor * g_live_cursor = nullptr;
+// Its status line, null without one. Wiped before anything else is printed.
+static CursorView *  g_cursor_view = nullptr;
+
+static void status_clear()
+{
+	if (g_cursor_view != nullptr)
+	{
+		g_cursor_view->clear();
+	}
+}
 
 // Decodes `feed` into one slot in n_batch-sized chunks, so a prefill larger than
 // the batch is a loop here instead of llama.cpp's GGML_ASSERT(n_tokens_all <=
@@ -2590,6 +2600,10 @@ static void write_artifacts(const Artifacts & a)
 		die("cannot create %s: %s", a.dir.c_str(), ec.message().c_str());
 	}
 	const std::string dir = a.dir + "/";
+
+	// An earlier render's trace does not describe this one, which may get none.
+	std::filesystem::remove(dir + "cursor_trace.npy", ec);
+	std::filesystem::remove(dir + "cursor_map.json", ec);
 
 	if (a.have_abc_text)
 	{
@@ -4432,15 +4446,15 @@ static void sections_compile(JobState & js)
 }
 
 // cursor_trace.npy, a CursorColumn row per semantic frame, and cursor_map.json,
-// which says what its indices count.
-static void cursor_write(const std::string & dir, const std::vector<float> & rows,
+// which says what its indices count. Returns an error, empty when written.
+static std::string cursor_write(const std::string & dir, const std::vector<float> & rows,
 	const LyricWords & w, const LyricCursor & c)
 {
 	const std::vector<int64_t> shape = { (int64_t) (rows.size() / CURSOR_COLUMNS), CURSOR_COLUMNS };
 	const std::string          err   = npy::save((dir + "/cursor_trace.npy").c_str(), shape, rows.data());
 	if (!err.empty())
 	{
-		die("%s", err.c_str());
+		return err;
 	}
 	json words = json::array();
 	for (size_t i = 0; i < w.words.size(); i++)
@@ -4462,7 +4476,7 @@ static void cursor_write(const std::string & dir, const std::vector<float> & row
 	m["words"]      = words;
 	m["notes"]      = notes;
 	m["score_token_byte"] = c.score_token_byte();
-	write_file_or_die(dir + "/cursor_map.json", dump_py(m));
+	return write_file(dir + "/cursor_map.json", dump_py(m));
 }
 
 // The shared decode loop: one llama_decode per step carrying one token for each
@@ -4779,6 +4793,7 @@ llama_pos Runner::prefill_branch(Seq & q, int slot, const std::vector<llama_toke
 		    js.tag.c_str(), what, (int) llama_memory_seq_pos_max(mem, slot) + 1, slot, feed.size());
 	}
 	js.branch_seconds += now_seconds() - t0;
+	status_clear();
 	printf("%sguidance: step %d: %s prefilled into slot %d (%zu + %zu tokens)\n",
 	       js.tag.c_str(), q.step, what, slot, prefix.size(), feed.size() - prefix.size());
 	return pos;
@@ -4793,6 +4808,7 @@ void Runner::branch_drop(Seq & q, Branch & b, const char * why)
 		die("guidance: slot %d still holds %d tokens after the %s branch was dropped",
 		    b.slot, (int) held + 1, branch_name(b.kind));
 	}
+	status_clear();
 	printf("%sguidance: step %d: %s branch dropped from slot %d (%s)\n",
 	       (*states)[q.job].tag.c_str(), q.step, branch_name(b.kind), b.slot, why);
 	b.live = false;
@@ -4827,6 +4843,7 @@ void Runner::take_entry(Seq & q, size_t idx)
 			prev.pos    = q.pos;
 			prev.live   = true;
 			prev.prefix.clear();     // it is never re-prefilled: see guidance_step
+			status_clear();
 			printf("%sguidance: step %d: slot %d relabelled as the previous branch\n",
 			       js.tag.c_str(), q.step, old_slot);
 		} else {
@@ -4885,6 +4902,7 @@ void Runner::guidance_step(Seq & q)
 			fetch_row(b, q.phase);
 			if (k == BRANCH_BLANK && js.req.replaces_blank())
 			{
+				status_clear();
 				printf("%sguidance: %s (%zu tokens) replaces the blank branch\n",
 				       js.tag.c_str(), negative_label(js.req).c_str(), b.prefix.size());
 			}
@@ -4977,6 +4995,7 @@ void Runner::score_enter(Seq & q)
 	b.weight = 0;   // until the header is written: score_guide (§9.2)
 	fetch_row(b, PHASE_ABC);
 	js.max_branches = std::max(js.max_branches, 2);
+	status_clear();
 	printf("%sguidance: score phase guided at %g by %s\n", js.tag.c_str(), js.req.cfg_score,
 	       negative_label(js.req).c_str());
 }
@@ -4994,10 +5013,12 @@ void Runner::score_guide(Seq & q, int first_step)
 	q.branch[BRANCH_BLANK].weight = js.req.cfg_score - 1.0;
 	if (q.header.state == HEADER_KEY)
 	{
+		status_clear();
 		printf("%sguidance: score phase guided at %g from abc step %d (after K:)\n",
 		       js.tag.c_str(), js.req.cfg_score, first_step);
 		return;
 	}
+	status_clear();
 	fprintf(stderr, "%swarning: the score reached its body without a K: line; the score phase "
 	        "is guided at %g from abc step %d\n", js.tag.c_str(), js.req.cfg_score, first_step);
 }
@@ -5040,6 +5061,7 @@ bool Runner::header_token(Seq & q, llama_token token)
 			{
 				js.tempo_sampled = insert ? json(nullptr) : json(wrote);
 			}
+			status_clear();
 			printf("%sscore: %s forced to %s (the model wrote %s)\n", js.tag.c_str(),
 			       key ? "key" : "tempo", value.c_str(),
 			       insert ? strf("no %s", field).c_str()
@@ -5072,6 +5094,7 @@ bool Runner::header_token(Seq & q, llama_token token)
 			draw(q);
 			return true;
 		}
+		status_clear();
 		fprintf(stderr, "%swarning: no room left under the abc cap to force %s%s; the "
 		        "score keeps its own\n", js.tag.c_str(), field, value.c_str());
 		header_scan(q.header, piece.substr(cut), false);
@@ -5132,6 +5155,7 @@ void Runner::score_close(Seq & q, const std::vector<llama_token> & bridge)
 	}
 	js.branch_seconds += now_seconds() - t0;
 	fetch_row(b, PHASE_SEM);
+	status_clear();
 	printf("%sguidance: step 0: the score branch in slot %d holds negative_prefix exactly "
 	       "(%zu tokens) and goes on as the negative of cfg_scale\n",
 	       js.tag.c_str(), b.slot, js.negative_prefix.size());
@@ -5167,6 +5191,7 @@ void Runner::score_close(Seq & q, const std::vector<llama_token> & bridge)
 		{
 			die("verify: slot %d still holds tokens after the fresh negative was dropped", slot);
 		}
+		status_clear();
 		printf("%sverify: the carried negative's first semantic row vs a fresh prefill: "
 		       "max |d| %.6g over %d ids, TV %.6g, argmax %s\n", js.tag.c_str(), worst,
 		       SPAN_SEM.total(), tv, agree ? "agrees" : "differs");
@@ -5412,6 +5437,7 @@ void Runner::apply(Seq & q, llama_token token)
 		return;
 	}
 
+	status_clear();
 	printf("%sabc:      %d tokens in %.2f s = %.2f tok/s%s\n", js.tag.c_str(),
 	       st.output_tokens, st.seconds, st.output_tps, st.truncated ? " (TRUNCATED)" : "");
 
@@ -5429,12 +5455,14 @@ void Runner::apply(Seq & q, llama_token token)
 	js.header_ok     = header_check(js.abc_text, js.tag);
 	if (js.req.has_tempo && js.abc_text.find(strf("\nQ:1/4=%g\n", js.req.score_tempo)) == std::string::npos)
 	{
+		status_clear();
 		fprintf(stderr, "%swarning: the score has no Q:1/4=%g line: it ended before its header "
 		        "was written, or there was no room to force it\n", js.tag.c_str(),
 		        js.req.score_tempo);
 	}
 	if (!js.req.score_key.empty() && js.abc_text.find("\nK:" + js.req.score_key + "\n") == std::string::npos)
 	{
+		status_clear();
 		fprintf(stderr, "%swarning: the score has no K:%s line: it ended before its header "
 		        "was written, or there was no room to force it\n", js.tag.c_str(),
 		        js.req.score_key.c_str());
@@ -5892,6 +5920,7 @@ void Runner::fail_hole(Seq & q, const std::string & why)
 	JobState &     js  = (*states)[q.job];
 	const TplSeg & seg = js.segs[q.seg];
 
+	status_clear();
 	printf("%sabc: hole %d (bars=%d): attempt %d, %s\n", js.tag.c_str(),
 	       js.tpl.holes, seg.bars, q.attempt, why.c_str());
 
@@ -5929,6 +5958,7 @@ void Runner::rest_fill(Seq & q)
 	const TplSeg & seg = js.segs[q.seg];
 
 	js.tpl.rest_filled++;
+	status_clear();
 	printf("%sabc: hole %d (bars=%d): filled with rests\n", js.tag.c_str(),
 	       js.tpl.holes, seg.bars);
 
@@ -6042,6 +6072,7 @@ void Runner::finish_continue(Seq & q, const char * stopped_by)
 	if (stopped_by != nullptr)
 	{
 		js.st_abc.truncated = true;
+		status_clear();
 		printf("%sabc: continue: stopped after %zu tokens, %s\n", js.tag.c_str(),
 		       q.hole_ids.size(), stopped_by);
 	}
@@ -6085,6 +6116,7 @@ void Runner::template_done(Seq & q)
 	st.output_tokens  = st.content_tokens + 1;
 	st.output_tps     = st.seconds > 0 ? st.output_tokens / st.seconds : 0;
 
+	status_clear();
 	printf("%sabc:      %d tokens in %.2f s = %.2f tok/s%s\n", js.tag.c_str(),
 	       st.output_tokens, st.seconds, st.output_tps, st.truncated ? " (TRUNCATED)" : "");
 	printf("%sabc: template: %d holes, %d sampled tokens, %d retries, %d rest-filled, "
@@ -6199,8 +6231,10 @@ void Runner::enter(Seq & q, int job)
 	}
 	if (js.req.cot == "off")
 	{
+		status_clear();
 		printf("%sabc:      skipped (cot=off)\n", js.tag.c_str());
 	} else {
+		status_clear();
 		printf("%sabc:      %zu externally provided tokens\n", js.tag.c_str(), js.abc_ids.size());
 	}
 	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
@@ -6244,6 +6278,7 @@ void Runner::keep_enter(Seq & q)
 
 	js.keep_seconds           = now_seconds() - t0;
 	js.st_sem.prefill_seconds = now_seconds() - q.t_phase0;
+	status_clear();
 	printf("%skeep: %d frames from %s prefilled (%zu + %d tokens, %.2f s)\n",
 	       js.tag.c_str(), q.step, js.keep_name.c_str(), js.prefix_sem.size(), q.step,
 	       js.keep_seconds);
@@ -6330,6 +6365,7 @@ void Runner::sections_cut(Seq & q, size_t idx)
 
 	q.sec_cuts++;
 	js.sec_seconds += now_seconds() - t0;
+	status_clear();
 	printf("%sabc: line %d: %% %s %d (bar %d, %.2f s): the score goes on under its own "
 	       "tags (%zu + %zu tokens, %.2f s)\n", js.tag.c_str(), s.line, s.section.c_str(),
 	       s.nth, s.bar, s.seconds, head, feed.size() - head, now_seconds() - t0);
@@ -6581,10 +6617,7 @@ void Runner::finish_job(Seq & q)
 {
 	JobState & js      = (*states)[q.job];
 	const bool stopped = !js.runaway.trigger.empty();
-	if (view != nullptr)
-	{
-		view->clear();
-	}
+	status_clear();
 	if (stopped)
 	{
 		js.runaway.tokens = (int) js.abc_ids.size();
@@ -6789,10 +6822,6 @@ void Runner::cursor_trace(Seq & q)
 	std::vector<float>       rows;
 	std::string              why;
 	feed.insert(feed.end(), q.history.begin(), q.history.end());
-	// An earlier render's trace does not describe this one.
-	std::error_code ec;
-	std::filesystem::remove(dir + "/cursor_trace.npy", ec);
-	std::filesystem::remove(dir + "/cursor_map.json", ec);
 	if (q.history.empty())
 	{
 		return;
@@ -6817,12 +6846,15 @@ void Runner::cursor_trace(Seq & q)
 		}
 		at += n;
 	}
+	if (why.empty())
+	{
+		why = cursor_write(dir, rows, js.words, *cursor);
+	}
 	if (!why.empty())
 	{
 		fprintf(stderr, "%swarning: no cursor trace: %s\n", js.tag.c_str(), why.c_str());
 		return;
 	}
-	cursor_write(dir, rows, js.words, *cursor);
 	printf("%scursor:   word and note of %zu frames in %.2f s\n", js.tag.c_str(), q.history.size(),
 	       now_seconds() - t0);
 }
@@ -7019,10 +7051,7 @@ void Runner::progress()
 		}
 	}
 
-	if (view != nullptr)
-	{
-		view->clear();
-	}
+	status_clear();
 	const double elapsed = now - t_loop0;
 	printf("ar: %.0f s, %d active (%d abc, %d semantic), %lld tokens, %.0f tok/s\n",
 	       elapsed, abc + sem, abc, sem, sampled, elapsed > 0 ? sampled / elapsed : 0);
@@ -7630,14 +7659,11 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	// armed it asks for no node and the graph is computed in one piece, as without it.
 	std::unique_ptr<LyricCursor> cursor;
 	std::unique_ptr<CursorView>  view;
-	if (p.live_cursor != CURSOR_OFF && !p.draft.file.empty())
-	{
-		die("--live-cursor does not support --draft");
-	}
-	if (p.live_cursor != CURSOR_OFF ||
+	const int                    live = cursor_view_mode(p.live_cursor);
+	if (live != CURSOR_OFF ||
 	    std::any_of(jobs.begin(), jobs.end(), [](const ArJob & j) { return j.cursor; }))
 	{
-		cursor.reset(new LyricCursor(model, vocab, p.live_cursor != CURSOR_OFF));
+		cursor.reset(new LyricCursor(model, vocab, live != CURSOR_OFF));
 		cparams.cb_eval           = LyricCursor::eval_cb;
 		cparams.cb_eval_user_data = cursor.get();
 	}
@@ -7663,10 +7689,11 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	r.ctx       = ctx;
 	r.vocab     = vocab;
 	r.cursor    = cursor.get();
-	if (p.live_cursor != CURSOR_OFF)
+	if (live != CURSOR_OFF)
 	{
-		view.reset(new CursorView(p.live_cursor));
+		view.reset(new CursorView(live));
 		g_live_cursor = cursor.get();
+		g_cursor_view = view.get();
 		r.view        = view.get();
 	}
 	r.mem       = llama_get_memory(ctx);
@@ -7774,6 +7801,7 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	llama_batch_free(r.batch);
 	llama_free(ctx);
 	g_live_cursor = nullptr;
+	g_cursor_view = nullptr;
 	return ok_jobs == (int) jobs.size() ? 0 : 1;
 }
 
@@ -8580,7 +8608,7 @@ ArParams parse_ar_args(const char * argv0, int argc, char ** argv)
 		usage(argv0);
 		die("--dump-logits is a single-request path; use --request");
 	}
-	check_draft_args(p.draft);
+	check_draft_args(p.draft, p.live_cursor);
 	if (!p.draft.file.empty() && !p.dump_logits.empty())
 	{
 		die("--draft does not support --dump-logits");
@@ -8622,8 +8650,12 @@ bool parse_draft_arg(const std::string & a, int argc, char ** argv, int & i, Dra
 	return true;
 }
 
-void check_draft_args(const DraftParams & d)
+void check_draft_args(const DraftParams & d, int live_cursor)
 {
+	if (!d.file.empty() && live_cursor != CURSOR_OFF)
+	{
+		die("--live-cursor does not support --draft");
+	}
 	// The flags still parse in a -DYUE2_EAGLE3=OFF build, so scripts keep working
 	// until they actually ask for a head.
 	if (!d.file.empty() && !eagle3_built)

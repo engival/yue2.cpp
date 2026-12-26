@@ -152,6 +152,12 @@ if(YUE2_BUILD_TESTS)
 	target_compile_options(yue2-guidance PRIVATE ${YUE2_WARN_FLAGS})
 	yue2_add_draft(yue2-guidance)
 
+	# The cursors' word and note counting (src/lyric_cursor.hpp) - no model.
+	add_executable(yue2-cursor-words tests/cursor_words.cpp src/lyric_cursor.cpp)
+	target_include_directories(yue2-cursor-words PRIVATE src)
+	target_link_libraries(yue2-cursor-words PRIVATE llama ggml)
+	target_compile_options(yue2-cursor-words PRIVATE ${YUE2_WARN_FLAGS})
+
 	# Stage 9 (handover): the offset measurement of SPEC_HANDOVER.md §4, the
 	# forced history of §5 and every request error of §2 — synthetic streams
 	# and a score in a string, so no model and no device either.

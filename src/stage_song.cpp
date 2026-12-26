@@ -572,7 +572,7 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			die("unknown argument %s", a.c_str());
 		}
 	}
-	check_draft_args(p.draft);
+	check_draft_args(p.draft, p.live_cursor);
 	if (p.request_path.empty() || p.out.empty())
 	{
 		usage(argv0);
@@ -669,7 +669,7 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			die("unknown argument %s", a.c_str());
 		}
 	}
-	check_draft_args(p.draft);
+	check_draft_args(p.draft, p.live_cursor);
 	if (p.jobs_path.empty())
 	{
 		usage_batch(argv0);

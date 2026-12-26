@@ -25,8 +25,8 @@ What they are and the files they write: README.md "Lyric and score cursors". Cod
   turns the display off with a warning.
 - Lyric span: the tokens of the request's lyrics in the slot's own prompt. Score span:
   ABC_START+1 .. ABC_END.
-- Words and lines are counted as in `lyric_words()`; a newline or punctuation token
-  counts as the next word.
+- Words and lines are counted as in `lyric_words()`, notes as in `score_notes()`
+  (`tests/cursor_words.cpp`); a token between two counts as the next one.
 
 ## Measured
 
@@ -46,7 +46,8 @@ Q8_0 AR; Arc = Intel Arc B70, AMD = Radeon 7900 XTX.
 | CPU, 100 frames without a score | 2.4 s |
 
 **Cost of `--live-cursor`** on top of the trace, same batch: Arc 244.5 -> 237.4. One song,
-no trace: 6-8.5 % of the semantic tokens/s on the Arc (October version, same capture).
+no trace, 1500 codes, 3 runs each, Arc: 133.3 -> 124.3 semantic tokens/s (-6.7 %), 142.9 -> 138.3 for
+the score (-3.2 %). Without a terminal to draw on nothing is read.
 
 **Same codes?** Five songs (three with scores, one cot=off, one instrumental), `ar
 --requests --parallel 4 --max-semantic 2500`, compared with `master`:
@@ -67,6 +68,11 @@ the graph split at layer 14; why that changes the rounding was not looked into.
 ## Limits
 
 - A `handover` song gets no trace: its prefix is not one prompt.
-- After the last line the lyric head parks on some word: go by `lyric_mass`.
-- Lyrics without ASCII letters or digits have no words.
+- After the last line the lyric head parks on some word, or past the last one (-1): go by
+  `lyric_mass`.
+- The trace replays the song under the request's own style. After a `guidance` style change or a
+  `sections` entry the slot was written under another prefix. One style change, 115 frames after it:
+  `lyric_mass` off by 0.032 on average (0.36 at most), another word on 3.
+- The trace runs before the song is handed on, so `batch --ar-only` passes each song on that much
+  later, and the other slots wait.
 - The live display follows the first song in its semantic phase only.

@@ -46,6 +46,9 @@ const float SUNG_LEAVE = 0.25f;
 // The tty line is redrawn at most this often.
 const double REDRAW_SECONDS = 0.1;
 
+// U+2019, the apostrophe of typeset lyrics.
+const char * const APOSTROPHE = "\xe2\x80\x99";
+
 std::string strip(const std::string & s)
 {
 	size_t a = 0;
@@ -61,18 +64,43 @@ std::string strip(const std::string & s)
 	return s.substr(a, b - a);
 }
 
-// A word counts when a letter or apostrophe-free stem is left once it is
-// lower-cased, cut to [a-z'], a trailing contraction dropped and the
-// apostrophes removed (a syllable count of zero otherwise).
+// Bytes of the word character at s[i], 0 when there is none: an ASCII letter, digit or
+// apostrophe, a typographic apostrophe, or any other UTF-8 character outside the
+// punctuation and symbol blocks (U+0080-BF, U+2000-2FFF, U+3000-303F, emoji).
+size_t word_char(const std::string & s, size_t i)
+{
+	const unsigned char c = (unsigned char) s[i];
+	if (c < 0x80)
+	{
+		return isalnum(c) || c == '\'' ? 1 : 0;
+	}
+	const size_t        n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+	const unsigned char d = i + 1 < s.size() ? (unsigned char) s[i + 1] : 0;
+	if (s.compare(i, 3, APOSTROPHE) == 0)
+	{
+		return 3;
+	}
+	if (c < 0xC3 || i + n > s.size() || c == 0xE2 || (c == 0xE3 && d == 0x80) ||
+	    (c == 0xF0 && d == 0x9F))
+	{
+		return 0;
+	}
+	return n;
+}
+
+// A word counts when a letter is left once it is lower-cased, its digits and a
+// trailing contraction dropped and the apostrophes removed (no syllables otherwise).
 bool sung_word(const std::string & w)
 {
 	std::string s;
-	for (char c : w)
+	for (size_t i = 0; i < w.size(); i++)
 	{
-		const char l = (char) tolower((unsigned char) c);
-		if ((l >= 'a' && l <= 'z') || l == '\'')
+		if (w.compare(i, 3, APOSTROPHE) == 0)
 		{
-			s += l;
+			s += '\'';
+			i += 2;
+		} else if (!isdigit((unsigned char) w[i])) {
+			s += (unsigned char) w[i] < 0x80 ? (char) tolower((unsigned char) w[i]) : w[i];
 		}
 	}
 	static const char * tails[] = { "'s", "'d", "'ll", "'ve", "'re", "'m", "'t" };
@@ -87,11 +115,6 @@ bool sung_word(const std::string & w)
 	}
 	s.erase(std::remove(s.begin(), s.end(), '\''), s.end());
 	return !s.empty();
-}
-
-bool word_char(char c)
-{
-	return isalnum((unsigned char) c) || c == '\'';
 }
 
 bool is_tag_line(const std::string & s)
@@ -131,15 +154,15 @@ LyricWords lyric_words(const std::string & lyrics)
 			std::vector<int> wb, we;
 			for (size_t i = 0; i < s.size();)
 			{
-				if (!word_char(s[i]))
+				size_t j = i;
+				for (size_t n = 0; j < s.size() && (n = word_char(s, j)) > 0;)
+				{
+					j += n;
+				}
+				if (j == i)
 				{
 					i++;
 					continue;
-				}
-				size_t j = i;
-				while (j < s.size() && word_char(s[j]))
-				{
-					j++;
 				}
 				if (sung_word(s.substr(i, j - i)))
 				{
@@ -760,24 +783,31 @@ bool parse_live_cursor_arg(const std::string & arg, int & mode)
 	return true;
 }
 
-CursorView::CursorView(int mode) : mode_(mode)
+int cursor_view_mode(int mode)
 {
 #ifdef _WIN32
 	const bool tty = _isatty(_fileno(stderr)) != 0;
 #else
 	const bool tty = isatty(fileno(stderr)) != 0;
+#endif
+	if (mode == CURSOR_TTY && !tty)
+	{
+		fprintf(stderr, "live cursor: stderr is not a terminal, nothing is drawn "
+		        "(--live-cursor=plain logs it)\n");
+		return CURSOR_OFF;
+	}
+	return mode;
+}
+
+CursorView::CursorView(int mode) : mode_(mode)
+{
+#ifndef _WIN32
 	winsize ws;
-	if (tty && ioctl(fileno(stderr), TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20)
+	if (ioctl(fileno(stderr), TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20)
 	{
 		width_ = ws.ws_col;
 	}
 #endif
-	if (mode_ == CURSOR_TTY && !tty)
-	{
-		fprintf(stderr, "live cursor: stderr is not a terminal, nothing is drawn "
-		        "(--live-cursor=plain logs it)\n");
-		mode_ = CURSOR_OFF;
-	}
 }
 
 void CursorView::clear()

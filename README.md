@@ -833,7 +833,10 @@ an artifacts directory gets both, per frame:
   | 5 `note` | the note or rest of the score |
   | 6 `score_mass`, 7 `score_peak`, 8 `score_token` | the same three for the score |
 
-  An index is −1 where there is nothing to point at (no words, `"cot": "off"`).
+  A head can also rest on what lies between words or notes (a comma, a line end, a
+  `[Section]` tag, a bar line, a chord): that counts as the next word or note. An
+  index is −1 when there is none: past the last one, in lyrics without words, in a
+  song without a score.
 - `cursor_map.json`: what the indices count. `words` is `[text, line]`, `lines` the
   lines' text, `notes` `[text, voice, byte offset in score.abc]`, and
   `score_token_byte` the byte offset of every score token.
@@ -843,8 +846,8 @@ Which word and note is at 1:00:
 ```python
 import json, numpy as np
 t, m = np.load("cursor_trace.npy"), json.load(open("cursor_map.json"))
-r = t[60 * m["frame_rate"]]
-print(m["words"][int(r[0])], m["notes"][int(r[5])])
+r = t[60 * m["frame_rate"]].astype(int)
+print(m["words"][r[0]] if r[0] >= 0 else None, m["notes"][r[5]] if r[5] >= 0 else None)
 ```
 
 The trace is made after the song's tokens are finished, by one pass of them through
@@ -852,18 +855,23 @@ the first 15 layers, so it changes nothing in that song and works with guidance,
 `--draft` and `semantic_keep`. It takes 2.1 s for a 5:41 song on an Arc B70;
 `--no-cursor-trace` turns it off. (In a batch on some cards, a 7900 XTX for one, a
 song's rounding depends on what its slot held before, so the next song in that slot
-may come out different with the trace off, as it does when the jobs are reordered.) A `handover` song, which is joined from several takes, gets none.
+may come out different with the trace off, as it does when the jobs are reordered.)
+It reads the song under the request's own `style`: where `guidance` or `sections`
+wrote a part under other tags, the attention masses there are close, not exact. A `handover` song, which is joined from several takes, gets none;
+the takes it renders do, in their own directories.
 
 `--live-cursor` (`song`, `batch`, `ar`; not with `--draft`) shows the word while the
 song is being written: one status line on a terminal's stderr with the lyric line,
 the word highlighted and the song time. Between lines it is dimmed, with the word
 the head is parked on underlined. `--live-cursor=plain` prints a line per word
 change instead, for logs. It shows the first song of a batch that is in its
-semantic phase. This one does read the head at every step: 7-9 % fewer semantic
+semantic phase. This one does read the head at every step: 6-7 % fewer semantic
 tokens a second on an Arc B70, and on some cards (a 7900 XTX) another take from the
 same seed.
 
-Words are runs of `[A-Za-z0-9']`: lyrics in other scripts get no words.
+Words are runs of letters, digits and apostrophes, in any script, with at least one
+letter: `1999` is not a word, and a line of only digits is not a line. Text written
+without spaces is one word per run.
 
 ## Decode
 
@@ -931,7 +939,7 @@ tarball — works; the quantize/tokenize formats are stable across versions.)
 optional `cot`, `seed`). The artifacts dir gets `score.abc`, `abc_tokens.npy`,
 `prefix.npy`, `plan.json`, `plan_manifest.json`, `semantic.npy` in the exact
 layout the Python pipeline's `SymbolicPlan.load()` verifies, so the reference
-NAR can resume from them. Q8_0 on the 7900 XTX: ~200 tokens/s in both phases
+NAR can resume from them, plus the two cursor files ("Lyric and score cursors"). Q8_0 on the 7900 XTX: ~200 tokens/s in both phases
 (torch ROCm: 42 / 33). The first Vulkan run of the 3B spends ~16 min compiling
 RADV pipelines; later runs start in under a second.
 

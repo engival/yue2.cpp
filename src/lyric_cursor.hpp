@@ -16,9 +16,10 @@
 
 // The request's lyrics as sung lines and words. Lines and words are counted
 // the way a line-level aligner counts them: a line is non-empty, not a
-// [Section] tag, and has at least one word; a word is a run of [A-Za-z0-9']
-// with a letter left once a trailing contraction is dropped. Word indices are
-// global over the song.
+// [Section] tag, and has at least one word; a word is a run of letters, digits
+// and apostrophes with a letter left once a trailing contraction is dropped.
+// Letters are ASCII's and every UTF-8 character that is not punctuation; a
+// typographic apostrophe is one too. Word indices are global over the song.
 struct LyricWords
 {
 	std::string              lyrics;
@@ -207,6 +208,10 @@ enum CursorMode
 
 // "--live-cursor[=tty|plain]" -> mode; returns false when `arg` is not that flag.
 bool parse_live_cursor_arg(const std::string & arg, int & mode);
+
+// `mode`, or CURSOR_OFF (and a note) for a status line with no terminal to draw it on:
+// asked before the capture is set up, so that nothing is read for nothing.
+int cursor_view_mode(int mode);
 
 class CursorView
 {
