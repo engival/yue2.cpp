@@ -9,7 +9,7 @@
 
 ## Changed
 
-- **llama.cpp / ggml moved from October to 2026-12-19.** The numerical tests against the PyTorch reference pass on AMD, Intel and CPU, and rendering speed is unchanged on both cards.
+- **llama.cpp / ggml moved from October to 2026-12-19.** The numerical tests against the PyTorch reference pass on AMD, Intel and CPU, and rendering speed is within a few percent of v0.1.1 on both cards.
 - **A seed gives a different song than it did in v0.1.1.** Seeds were only ever repeatable on the same build and card. To keep a song, keep its `--artifacts` directory: `yue2 nar` and `yue2 vae` render its saved tokens again.
 - Building from source needs Python 3 and CMake 3.22.1+, and no longer `glslc`. The first build downloads and compiles Shaderc.
 
