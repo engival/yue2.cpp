@@ -66,6 +66,8 @@ yue2_add_opus(yue2-vae)
 option(YUE2_EAGLE3 "EAGLE-3 speculative decoding (--draft); uses llama.cpp's experimental llama-ext.h" ON)
 message(STATUS "yue2: EAGLE-3 speculative decoding (--draft) ${YUE2_EAGLE3}")
 function(yue2_add_draft target)
+	# The live lyric cursor (--live-cursor) goes wherever src/stage_ar.cpp does.
+	target_sources(${target} PRIVATE src/lyric_cursor.cpp)
 	if(YUE2_EAGLE3)
 		target_sources(${target} PRIVATE src/draft_eagle3.cpp)
 		target_include_directories(${target} SYSTEM PRIVATE llama.cpp/src)
@@ -149,6 +151,12 @@ if(YUE2_BUILD_TESTS)
 	target_link_libraries(yue2-guidance PRIVATE llama ggml vendor::hash vendor::nlohmann)
 	target_compile_options(yue2-guidance PRIVATE ${YUE2_WARN_FLAGS})
 	yue2_add_draft(yue2-guidance)
+
+	# The cursors' word and note counting (src/lyric_cursor.hpp) - no model.
+	add_executable(yue2-cursor-words tests/cursor_words.cpp src/lyric_cursor.cpp)
+	target_include_directories(yue2-cursor-words PRIVATE src)
+	target_link_libraries(yue2-cursor-words PRIVATE llama ggml)
+	target_compile_options(yue2-cursor-words PRIVATE ${YUE2_WARN_FLAGS})
 
 	# Stage 9 (handover): the offset measurement of SPEC_HANDOVER.md §4, the
 	# forced history of §5 and every request error of §2 — synthetic streams

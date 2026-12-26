@@ -15,6 +15,7 @@
 #include "common/noise.hpp"
 #include "common/util.hpp"
 
+#include "lyric_cursor.hpp"
 #include "npy.hpp"
 
 #ifdef _WIN32
@@ -150,6 +151,7 @@ void usage(const char * argv0)
 	        "        [--gpu N] [--cpu] [--nar-f32] [--noise FILE] [--steps 16]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
+	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]\n", argv0);
 }
@@ -164,6 +166,7 @@ void usage_batch(const char * argv0)
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
 	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
 	        "        [--opus-bitrate 160]\n"
+	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]   --draft needs --parallel 1\n"
 	        "\n"
@@ -555,6 +558,10 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.seed     = parse_seed_arg("--seed", need(argc, argv, i));
 		} else if (a == "--vk-f16-matmul" || a == "--no-vk-f16-matmul") {
 			die_vae_precision(a);
+		} else if (parse_live_cursor_arg(a, p.live_cursor)) {
+			continue;
+		} else if (a == "--no-cursor-trace") {
+			p.cursor_trace = false;
 		} else if (parse_draft_arg(a, argc, argv, i, p.draft)) {
 			continue;
 		} else if (a == "-h" || a == "--help") {
@@ -565,7 +572,7 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			die("unknown argument %s", a.c_str());
 		}
 	}
-	check_draft_args(p.draft);
+	check_draft_args(p.draft, p.live_cursor);
 	if (p.request_path.empty() || p.out.empty())
 	{
 		usage(argv0);
@@ -648,6 +655,10 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.seed     = parse_seed_arg("--seed", need(argc, argv, i));
 		} else if (a == "--vk-f16-matmul" || a == "--no-vk-f16-matmul") {
 			die_vae_precision(a);
+		} else if (parse_live_cursor_arg(a, p.live_cursor)) {
+			continue;
+		} else if (a == "--no-cursor-trace") {
+			p.cursor_trace = false;
 		} else if (parse_draft_arg(a, argc, argv, i, p.draft)) {
 			continue;
 		} else if (a == "-h" || a == "--help") {
@@ -658,7 +669,7 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			die("unknown argument %s", a.c_str());
 		}
 	}
-	check_draft_args(p.draft);
+	check_draft_args(p.draft, p.live_cursor);
 	if (p.jobs_path.empty())
 	{
 		usage_batch(argv0);
@@ -1110,7 +1121,8 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 		}
 		// The trace belongs beside the artifacts it explains, so a job whose
 		// directory is the temporary one this run removes traces nothing.
-		jobs[k].trace = p.guidance_trace && !temp_dir[k];
+		jobs[k].trace  = p.guidance_trace && !temp_dir[k];
+		jobs[k].cursor = p.cursor_trace && !temp_dir[k];
 		if (p.guidance_trace && temp_dir[k])
 		{
 			printf("--guidance-trace: job %zu has no artifacts directory to write "
@@ -1143,6 +1155,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	ar_params.max_abc           = p.max_abc;
 	ar_params.max_semantic      = p.max_semantic;
 	ar_params.continue_on_error = p.continue_on_error;
+	ar_params.live_cursor       = p.live_cursor;
 	ar_params.draft             = p.draft;
 	ar_params.stop_runaway      = p.stop_runaway;
 
@@ -1385,8 +1398,10 @@ int run_song(const SongParams & p)
 	bp.nar_f32   = p.nar_f32;
 	bp.nar_lora  = p.nar_lora;
 	bp.guidance_trace = p.guidance_trace;
+	bp.cursor_trace   = p.cursor_trace;
 	bp.no_tags   = p.no_tags;
 	bp.opus_bitrate = p.opus_bitrate;
+	bp.live_cursor = p.live_cursor;
 	bp.draft     = p.draft;
 	bp.stop_runaway = p.stop_runaway;
 

@@ -34,6 +34,8 @@ manual; this file is where things are and the rules that were learned the hard w
   `YUE2_EAGLE3` (default ON) because it uses llama.cpp's experimental
   `src/llama-ext.h`: only `src/draft_eagle3.cpp` may include it; OFF builds the
   stubs in `draft_eagle3.hpp`. Keep `stage_ar.cpp` / `stage_song.cpp` `#ifdef`-free.
+- `src/lyric_cursor.*` — which lyric word and score note each frame is on (attention heads L14.H10 and
+  L10.H3): `cursor_trace.npy` for every song, `--live-cursor` on screen. `src/STATUS_CURSOR.md`.
 - `tests/golden/` — golden inputs/outputs (`*.npy` gitignored, `*_meta.json`
   committed with SHA-256s). `tests/out/` — scratch, gitignored.
 
