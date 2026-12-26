@@ -13,7 +13,7 @@ manual; this file is where things are and the rules that were learned the hard w
   the SPEC, exact commands. `STATUS_NAR_PERF.md` has the per-op profiles.
 - `docs/vulkan_burst_investigation.md` — why F32 on ggml-vulkan needs
   `GGML_VK_DISABLE_F16` + `GGML_VK_DISABLE_COOPMAT` (fp16 staging of F32 matmul).
-- Request JSON options (`score_key`, `score_tempo`, `abc_template`, `cfg_score`,
+- Request JSON options (`score_key`, `score_tempo`, `score_temperature`, `abc_template`, `cfg_score`,
   `negative_*`, `sections`, `handover`, `semantic_keep`, …) — the table in README
   "Write a request" indexes them all. They have no CLI flags. A new option gets a
   row there; it is parsed and validated in `src/stage_ar.cpp`, tested in

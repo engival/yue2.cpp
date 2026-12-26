@@ -385,6 +385,7 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	cfg["cfg_score"]       = ar.cfg_score;
 	cfg["score_tempo"]     = ar.score_tempo != 0 ? json(ar.score_tempo) : json(nullptr);
 	cfg["score_key"]       = ar.score_key.empty() ? json(nullptr) : json(ar.score_key);
+	cfg["score_temperature"] = ar.score_temperature != 0 ? json(ar.score_temperature) : json(nullptr);
 	cfg["seed"]            = ar.seed;
 	cfg["backend"]         = "yue2.cpp";
 	cfg["ar_gguf"]         = p.ar_model;
@@ -927,6 +928,7 @@ void write_handoff(const ArJob & job, const ArResult & ar, const json & draft,
 	out["cfg_score"]       = ar.cfg_score;
 	out["score_tempo"]     = ar.score_tempo;
 	out["score_key"]       = ar.score_key;
+	out["score_temperature"] = ar.score_temperature;
 	out["card"]            = ar.card;
 	out["template"]        = ar.is_template ? json_template(ar.tpl) : json(nullptr);
 	out["parallel"]        = ar.parallel;
@@ -995,6 +997,7 @@ Handoff read_handoff(ArJob & job)
 		in.at("cfg_score").get_to(ar.cfg_score);
 		in.at("score_tempo").get_to(ar.score_tempo);
 		in.at("score_key").get_to(ar.score_key);
+		in.at("score_temperature").get_to(ar.score_temperature);
 		in.at("card").get_to(ar.card);
 		in.at("parallel").get_to(ar.parallel);
 		in.at("slot").get_to(ar.slot);

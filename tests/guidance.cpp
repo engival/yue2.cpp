@@ -768,6 +768,26 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "
 	  "\"score_key\": \"Gm\"",
 	  "\"score_key\" with \"handover\"", "a handover reuses its base take's score" },
+
+	// --- "score_temperature", SPEC_NEGATIVE §12 -----------------------------
+	{ "\"score_temperature\": 0.95",          nullptr, "a hotter score phase" },
+	{ "\"score_temperature\": 2",             nullptr, "the upper bound" },
+	{ "\"score_temperature\": null",          nullptr, "null is absent" },
+	{ "\"score_temperature\": 0.9, \"score_key\": \"Gm\", \"score_tempo\": 90, \"cfg_score\": 2, "
+	  "\"negative_lyrics\": true", nullptr, "with every other score option" },
+	{ "\"score_temperature\": 0.9, "
+	  "\"abc_template\": \"X:1\\nK:C\\n%%yue2-continue\\n\"", nullptr, "a continued score is sampled" },
+	{ "\"score_temperature\": 0",    "\"score_temperature\" must be a number above 0", "0 is --greedy" },
+	{ "\"score_temperature\": -1",   "\"score_temperature\" must be a number above 0", "negative" },
+	{ "\"score_temperature\": 2.1",  "\"score_temperature\" must be a number above 0", "too hot" },
+	{ "\"score_temperature\": \"1\"", "\"score_temperature\" must be a number above 0", "a string" },
+	{ "\"score_temperature\": 0.9, \"abc\": \"X:1\\nK:C\\n\"",
+	  "\"score_temperature\" with \"abc\"", "a given score is not sampled" },
+	{ "\"score_temperature\": 0.9, \"cot\": \"off\"",
+	  "\"score_temperature\" is the score phase's", "cot=off" },
+	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "
+	  "\"score_temperature\": 0.9",
+	  "\"score_temperature\" with \"handover\"", "a handover reuses its base take's score" },
 };
 
 void run_requests()

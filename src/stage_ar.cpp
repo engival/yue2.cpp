@@ -116,6 +116,8 @@ static const int    GUIDANCE_MAX_OFFSET = 1000000;
 // "score_tempo", quarter notes per minute (SPEC_NEGATIVE §10.2).
 static const double SCORE_TEMPO_MIN = 20.0;
 static const double SCORE_TEMPO_MAX = 300.0;
+// "score_temperature" (SPEC_NEGATIVE §12): above this the score is noise.
+static const double SCORE_TEMPERATURE_MAX = 2.0;
 
 struct Keyframe
 {
@@ -291,6 +293,7 @@ struct Request
 	bool        has_tempo  = false;               // "score_tempo": the forced Q: (§10)
 	double      score_tempo = 0;                  // quarter notes per minute
 	std::string score_key;                        // "score_key": the forced K: (§11), "" = the model's own
+	double      score_temperature = 0;            // "score_temperature": the abc phase's (§12), 0 = the default
 	bool        has_guidance = false;             // "guidance": SPEC_GUIDANCE.md
 	std::vector<GuidanceEntry> guidance;
 	bool        has_keep   = false;               // "semantic_keep": SPEC_KEEP.md
@@ -2583,6 +2586,10 @@ static void write_artifacts(const Artifacts & a)
 		{
 			plan["score_key"] = a.req->score_key;
 		}
+		if (a.req->score_temperature != 0)
+		{
+			plan["score_temperature"] = a.req->score_temperature;
+		}
 		if (!a.header_ok)
 		{
 			plan["score_header_ok"] = false;
@@ -3263,6 +3270,19 @@ static std::string parse_request_json(const json & root, const std::string & whe
 		}
 		req.score_key = root["score_key"].get<std::string>();
 	}
+	if (root.contains("score_temperature") && !root["score_temperature"].is_null())
+	{
+		// Checked here and not in validate_request: 0 is the unset value there.
+		if (!root["score_temperature"].is_number() ||
+		    !(root["score_temperature"].get<double>() > 0) ||
+		    root["score_temperature"].get<double>() > SCORE_TEMPERATURE_MAX)
+		{
+			return strf("%s: \"score_temperature\" must be a number above 0 and at most %g, or "
+			            "null: the sampling temperature of the score phase (default %g)", path,
+			            SCORE_TEMPERATURE_MAX, sampling_abc().temperature);
+		}
+		req.score_temperature = root["score_temperature"].get<double>();
+	}
 	if (root.contains("guidance") && !root["guidance"].is_null())
 	{
 		const std::string err = parse_guidance(root["guidance"], req.guidance);
@@ -3514,6 +3534,27 @@ static std::string validate_request(const Request & r)
 		if (r.cot == "off")
 		{
 			return "\"score_key\" forces the score's K: line, and cot=off writes no score — "
+			       "use cot=melody or cot=full";
+		}
+	}
+
+	// SPEC_NEGATIVE §12: it needs a score phase, and a template has one (its
+	// holes and what follows %%yue2-continue are sampled).
+	if (r.score_temperature != 0)
+	{
+		if (r.has_abc)
+		{
+			return "\"score_temperature\" with \"abc\": the score is given, so none of it is "
+			       "sampled";
+		}
+		if (r.has_handover)
+		{
+			return "\"score_temperature\" with \"handover\": a handover reuses its base take's "
+			       "score, so none of it is sampled";
+		}
+		if (r.cot == "off")
+		{
+			return "\"score_temperature\" is the score phase's, and cot=off writes no score — "
 			       "use cot=melody or cot=full";
 		}
 	}
@@ -4397,8 +4438,14 @@ llama_token Runner::sample(Seq & q, const float * logits)
 	}
 	JobState &       js  = (*states)[q.job];
 	const bool       abc = q.phase == PHASE_ABC;
-	const Sampling & s   = abc ? s_abc : s_sem;
+	Sampling         s   = abc ? s_abc : s_sem;
 	GenStats &       st  = abc ? js.st_abc : js.st_sem;
+
+	// The job's own (SPEC_NEGATIVE §12); --greedy, already 0 here, wins.
+	if (abc && js.req.score_temperature != 0 && s.temperature != 0)
+	{
+		s.temperature = js.req.score_temperature;
+	}
 
 	const bool legacy_off = abc ? false : js.req.cot == "off";
 
@@ -6433,6 +6480,7 @@ void Runner::finish_job(Seq & q)
 	r.cfg_score       = js.req.cfg_score;
 	r.score_tempo     = js.req.has_tempo ? js.req.score_tempo : 0;
 	r.score_key       = js.req.score_key;
+	r.score_temperature = js.req.score_temperature;
 	r.card        = card;
 	r.ok          = true;
 	r.is_template = js.is_template;

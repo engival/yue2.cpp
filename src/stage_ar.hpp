@@ -151,6 +151,7 @@ struct ArResult
 	double               cfg_score = 1.0;     // the score phase's guidance (§8), 1 = unguided
 	double               score_tempo = 0;     // the forced Q: (§10), 0 = the model's own
 	std::string          score_key;           // the forced K: (§11), "" = the model's own
+	double               score_temperature = 0; // the score phase's temperature (§12), 0 = the default
 	std::string          card;          // ggml device description
 	bool                 ok        = false;   // false until the job's artifacts are on disk
 	std::string          error;               // why not, when ok == false

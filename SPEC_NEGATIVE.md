@@ -383,3 +383,16 @@ that ends in `K:Gm` + `%%yue2-continue`.
   is on for the very next draw, as after a sampled `K:` line.
 - Errors as in §10.2, for the same requests.
 - `plan.json` and `config.json` record `score_key`. Not in the engine's `request.json`.
+
+## 12. `score_temperature`: the score phase's sampling temperature
+
+`"score_temperature": t`, `0 < t <= 2`; absent / `null` = the reference's 0.7. Per job, so
+a batch may mix them. It replaces the temperature of every sampled score token (template
+holes and what follows `%%yue2-continue` included) and nothing else: top-k, top-p, the
+penalty and the semantic phase are untouched, and given or forced tokens are not sampled.
+
+- `--greedy` wins over it.
+- Errors: not a number / out of range; `abc` (so `semantic_keep` too), `cot: "off"`,
+  `handover`. Unlike §10 and §11 it is allowed with `abc_template`.
+- `plan.json` records it when set, `config.json` always (`null` = default). Not in the
+  engine's `request.json`.
