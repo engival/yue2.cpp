@@ -203,8 +203,8 @@ Record wall time per tile and total on Vulkan and on CPU.
 ## 7. Alternate input — Ruach Studio YuE2-VAE-RS x3 GGUF
 
 `yue2 vae` also reads the GGUFs from `goldhub/YuE2-VAE-RS-x3`
-(`YuE2-VAE-RS-x3_v1-F32.gguf`, `_v3.2-F32.gguf`, …), an independently produced
-200.8 M-param decoder trained in the same latent space. It is recognized by its
+(`YuE2-VAE-RS-x3_v1-F32.gguf`, `_v3.2-F32.gguf`, …), a 200.8 M-param
+decoder for the same latent space, trained from m-a-p's Standard one. It is recognized by its
 metadata keys, and its loader translates it into the §3 graph; §2–§4 stay the
 contract for the converter's own files. Details and verification numbers:
 [src/STATUS_X3.md](src/STATUS_X3.md).

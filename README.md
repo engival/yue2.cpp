@@ -839,9 +839,9 @@ Measured, 164 s song: Vulkan 7900 XTX 7.5 s, Intel Arc B70 15 s, CPU (i9-11900K)
 
 **Ruach Studio's YuE2-VAE-RS x3 decoder.** The same command reads the
 `YuE2-VAE-RS-x3` GGUFs (`goldhub/YuE2-VAE-RS-x3`, e.g.
-`YuE2-VAE-RS-x3_v3.2-F32.gguf`), an independently produced 200.8 M-param
-decoder for the same latent space; it is recognized by its `yue2-vae.*` GGUF
-keys. It is float32 only (`--im2col f16` and `--vk-f16-matmul` are refused),
+`YuE2-VAE-RS-x3_v3.2-F32.gguf`, CC BY-NC 4.0, **non-commercial**), a 200.8 M-param
+decoder for the same latent space, trained from m-a-p's Standard one; it is
+recognized by its `yue2-vae.*` GGUF keys. It is float32 only (`--im2col f16` and `--vk-f16-matmul` are refused),
 takes `halo_frames = 60` from the file (a smaller `--halo-frames` is raised
 with a printed notice; `--core-frames` can stay 256), and outputs `1920·T`
 samples, not `1920·T − 64`. On Vulkan exact F32 it matches a torch CPU decode

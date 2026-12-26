@@ -61,3 +61,6 @@ The prebuilt archives link these statically (Linux) or ship them as DLLs
 
 - **m-a-p/YuE2-Vae** and **m-a-p/YuE2-3B** — CC BY-NC 4.0. Non-commercial.
   Converting them to GGUF with this tool does not change their license.
+- **[goldhub/YuE2-VAE-RS-x3](https://huggingface.co/goldhub/YuE2-VAE-RS-x3)**
+  (Ruach Studio) — CC BY-NC 4.0. Non-commercial. An alternative decoder,
+  trained from m-a-p/YuE2-Vae, that `yue2 vae` can read.
