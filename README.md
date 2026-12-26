@@ -848,16 +848,20 @@ print(m["words"][int(r[0])], m["notes"][int(r[5])])
 ```
 
 The trace is made after the song's tokens are finished, by one pass of them through
-the first 15 layers, so it changes nothing in the song and works with guidance,
-`--draft` and `semantic_keep`. @COST@ `--no-cursor-trace` turns it
-off. A `handover` song, which is joined from several takes, gets none.
+the first 15 layers, so it changes nothing in that song and works with guidance,
+`--draft` and `semantic_keep`. It takes 2.1 s for a 5:41 song on an Arc B70;
+`--no-cursor-trace` turns it off. (In a batch on some cards, a 7900 XTX for one, a
+song's rounding depends on what its slot held before, so the next song in that slot
+may come out different with the trace off, as it does when the jobs are reordered.) A `handover` song, which is joined from several takes, gets none.
 
 `--live-cursor` (`song`, `batch`, `ar`; not with `--draft`) shows the word while the
 song is being written: one status line on a terminal's stderr with the lyric line,
 the word highlighted and the song time. Between lines it is dimmed, with the word
 the head is parked on underlined. `--live-cursor=plain` prints a line per word
 change instead, for logs. It shows the first song of a batch that is in its
-semantic phase. This one does read the head at every step@LIVE@.
+semantic phase. This one does read the head at every step: 7-9 % fewer semantic
+tokens a second on an Arc B70, and on some cards (a 7900 XTX) another take from the
+same seed.
 
 Words are runs of `[A-Za-z0-9']`: lyrics in other scripts get no words.
 
