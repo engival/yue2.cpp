@@ -67,12 +67,19 @@ struct Config
 	int     time_freq  = 256;
 };
 
+struct Weights
+{
+	ggml_context *        ctx = nullptr;
+	ggml_backend_buffer_t buf = nullptr;
+};
+
 struct Model
 {
-	Config cfg;
-	ggml_context *        ctx  = nullptr;
-	ggml_backend_buffer_t abuf = nullptr;   // AR weights
-	ggml_backend_buffer_t nbuf = nullptr;   // NAR weights
+	Config  cfg;
+	int64_t vocab = 0;
+	Weights ar;
+	Weights nar;
+	Weights norm;   // output_norm alone, once --low-memory has dropped `ar`
 	std::map<std::string, ggml_tensor *> tensors;
 
 	ggml_tensor * get(const std::string & name) const
@@ -96,9 +103,8 @@ struct Model
 // a targeted tensor is widened to F32, takes every adapter's delta and is
 // narrowed back once. Tensors no adapter names keep the untouched path, which is
 // what makes a run without the flag bit-identical (SPEC_LORA.md §3.3).
-static ggml_backend_buffer_t load_gguf(const char * path, const char * arch, ggml_backend_t backend,
-                                       Model & model, bool widen_f16, lora::Merge * merge,
-                                       gguf_context ** gc_out)
+static Weights load_gguf(const char * path, const char * arch, ggml_backend_t backend,
+                         Model & model, bool widen_f16, lora::Merge * merge)
 {
 	gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
 	gguf_context * gc = gguf_init_from_file(path, gp);
@@ -119,6 +125,16 @@ static ggml_backend_buffer_t load_gguf(const char * path, const char * arch, ggm
 		die("GGUF '%s' contains no tensors", path);
 	}
 
+	Weights w;
+	{
+		ggml_init_params ip = {
+			/*.mem_size   =*/ ggml_tensor_overhead() * (size_t) (n_tensors + 1),
+			/*.mem_buffer =*/ nullptr,
+			/*.no_alloc   =*/ true,
+		};
+		w.ctx = ggml_init(ip);
+	}
+
 	for (int64_t i = 0; i < n_tensors; i++)
 	{
 		const char *    name = gguf_get_tensor_name(gc, i);
@@ -128,7 +144,7 @@ static ggml_backend_buffer_t load_gguf(const char * path, const char * arch, ggm
 		{
 			type = GGML_TYPE_F32;
 		}
-		ggml_tensor * t = ggml_new_tensor_4d(model.ctx, type, ne[0], ne[1], ne[2], ne[3]);
+		ggml_tensor * t = ggml_new_tensor_4d(w.ctx, type, ne[0], ne[1], ne[2], ne[3]);
 		ggml_set_name(t, name);
 		if (model.tensors.count(name) != 0)
 		{
@@ -144,8 +160,8 @@ static ggml_backend_buffer_t load_gguf(const char * path, const char * arch, ggm
 		merge->bind(model.tensors);
 	}
 
-	ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(model.ctx, backend);
-	if (buf == nullptr)
+	w.buf = ggml_backend_alloc_ctx_tensors(w.ctx, backend);
+	if (w.buf == nullptr)
 	{
 		die("failed to allocate the weight buffer for '%s'", path);
 	}
@@ -205,8 +221,24 @@ static ggml_backend_buffer_t load_gguf(const char * path, const char * arch, ggm
 	}
 	fclose(f);
 
-	*gc_out = gc;
-	return buf;
+	gguf_free(gc);
+	return w;
+}
+
+// Takes one file's tensors off the device again (--low-memory).
+static void drop_weights(Model & model, Weights & w)
+{
+	if (w.ctx == nullptr)
+	{
+		return;
+	}
+	for (ggml_tensor * t = ggml_get_first_tensor(w.ctx); t != nullptr; t = ggml_get_next_tensor(w.ctx, t))
+	{
+		model.tensors.erase(ggml_get_name(t));
+	}
+	ggml_backend_buffer_free(w.buf);
+	ggml_free(w.ctx);
+	w = Weights();
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +631,9 @@ static void usage(const char * argv0)
 		"usage: %s --ar yue2-ar-f16.gguf -m yue2-nar-f16.gguf\n"
 		"           (--artifacts DIR | --prefix prefix.npy --codec semantic.npy)\n"
 		"           (--noise noise.npy | --seed N) -o latent.npy\n"
-		"           [--steps 16] [--context 24576] [--query-chunk 1024] [--prefill-block 512]\n"
+		"           [--steps 16] [--context 24576] [--low-memory]\n"
+		"           [--piece SECONDS [--overlap SECONDS] [--lookahead SECONDS]]\n"
+		"           [--query-chunk 1024] [--prefill-block 512]\n"
 		"           [--gpu N] [--cpu] [--threads N]\n"
 		"           [--frames N] [--flash-attn] [--kv-f16] [--dump-dir DIR] [--dump-kv-all]\n"
 		"           [--weights f16|f32] [--vk-f16-matmul] [--nar-lora LORA.safetensors[:S]]\n", argv0);
@@ -707,6 +741,17 @@ static bool json_int(const std::string & path, const char * key, long long & out
 
 } // namespace
 
+int64_t parse_seconds(const char * flag, const char * value)
+{
+	char * rest = nullptr;
+	const double v = strtod(value, &rest);
+	if (rest == value || *rest != '\0' || !(v >= 0 && v <= 3600))
+	{
+		die("%s needs a number of seconds, not '%s'", flag, value);
+	}
+	return (int64_t) llround(v * 25);
+}
+
 NarParams parse_nar_args(const char * argv0, int argc, char ** argv)
 {
 	NarParams p;
@@ -745,6 +790,14 @@ NarParams parse_nar_args(const char * argv0, int argc, char ** argv)
 			p.steps = atoi(need(argc, argv, i));
 		} else if (a == "--context") {
 			p.context = atoll(need(argc, argv, i));
+		} else if (a == "--low-memory") {
+			p.low_memory = true;
+		} else if (a == "--piece") {
+			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
+		} else if (a == "--overlap") {
+			p.overlap_frames = parse_seconds("--overlap", need(argc, argv, i));
+		} else if (a == "--lookahead") {
+			p.tail_frames = parse_seconds("--lookahead", need(argc, argv, i));
 		} else if (a == "--query-chunk") {
 			p.query_chunk = atoll(need(argc, argv, i));
 		} else if (a == "--prefill-block") {
@@ -842,6 +895,60 @@ struct NarSession
 	Model          model;
 };
 
+static gguf_context * open_header(const std::string & path)
+{
+	gguf_context * gc = gguf_init_from_file(path.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ nullptr });
+	if (gc == nullptr)
+	{
+		die("cannot open GGUF '%s'", path.c_str());
+	}
+	return gc;
+}
+
+static void load_ar(NarSession & s, const NarParams & p)
+{
+	const int64_t t0 = now_us();
+	drop_weights(s.model, s.model.norm);
+	s.model.ar = load_gguf(p.ar_model.c_str(), "qwen3", s.backend, s.model, p.widen_f16, nullptr);
+	printf("load:    AR  %.3f s, %.1f MiB\n", (now_us() - t0) / 1e6,
+	       ggml_backend_buffer_get_size(s.model.ar.buf) / 1024.0 / 1024.0);
+}
+
+static void load_nar(NarSession & s, const NarParams & p)
+{
+	const int64_t t0 = now_us();
+	lora::Merge   merge;
+	merge.load(p.nar_lora);
+	s.model.nar = load_gguf(p.model.c_str(), "yue2-nar", s.backend, s.model, p.widen_f16,
+	                        merge.empty() ? nullptr : &merge);
+	printf("load:    NAR %.3f s, %.1f MiB\n", (now_us() - t0) / 1e6,
+	       ggml_backend_buffer_get_size(s.model.nar.buf) / 1024.0 / 1024.0);
+	merge.report();
+}
+
+// The AR weights serve the prefill only, except for the final norm: the velocity
+// head uses it too, so it moves to a buffer of its own.
+static void drop_ar(NarSession & s)
+{
+	Model &             model = s.model;
+	const ggml_tensor * from  = model.get("output_norm.weight");
+	std::vector<uint8_t> bytes(ggml_nbytes(from));
+	ggml_backend_tensor_get(from, bytes.data(), 0, bytes.size());
+
+	model.norm.ctx = ggml_init({ ggml_tensor_overhead() * 2, nullptr, /*.no_alloc =*/ true });
+	ggml_tensor * to = ggml_dup_tensor(model.norm.ctx, from);
+	ggml_set_name(to, "output_norm.weight");
+	drop_weights(model, model.ar);
+
+	model.norm.buf = ggml_backend_alloc_ctx_tensors(model.norm.ctx, s.backend);
+	if (model.norm.buf == nullptr)
+	{
+		die("failed to allocate the output norm");
+	}
+	ggml_backend_tensor_set(to, bytes.data(), 0, bytes.size());
+	model.tensors["output_norm.weight"] = to;
+}
+
 static NarSession * nar_open(const NarParams & p)
 {
 	// backend ---------------------------------------------------------------
@@ -860,25 +967,10 @@ static NarSession * nar_open(const NarParams & p)
 	       ggml_backend_name(backend),
 	       ggml_backend_dev_description(ggml_backend_get_device(backend)));
 
-	// model -----------------------------------------------------------------
-	Model & model = s->model;
-	{
-		ggml_init_params ip = {
-			/*.mem_size   =*/ ggml_tensor_overhead() * 1024,
-			/*.mem_buffer =*/ nullptr,
-			/*.no_alloc   =*/ true,
-		};
-		model.ctx = ggml_init(ip);
-	}
-
-	const int64_t t_load0 = now_us();
-	gguf_context * gc_ar  = nullptr;
-	gguf_context * gc_nar = nullptr;
-	lora::Merge    merge;
-	merge.load(p.nar_lora);
-	model.abuf = load_gguf(p.ar_model.c_str(), "qwen3",    backend, model, p.widen_f16, nullptr, &gc_ar);
-	model.nbuf = load_gguf(p.model.c_str(),    "yue2-nar", backend, model, p.widen_f16,
-	                       merge.empty() ? nullptr : &merge, &gc_nar);
+	// config, from the two headers -------------------------------------------
+	Model &        model  = s->model;
+	gguf_context * gc_ar  = open_header(p.ar_model);
+	gguf_context * gc_nar = open_header(p.model);
 
 	const std::string sha_ar  = kv_str(gc_ar,  "yue2.source_sha256");
 	const std::string sha_nar = kv_str(gc_nar, "yue2.source_sha256");
@@ -905,15 +997,15 @@ static NarSession * nar_open(const NarParams & p)
 	c.t_shift    = kv_f32(gc_nar, "yue2nar.timestep_shift",                     c.t_shift);
 	c.time_freq  = kv_i32(gc_nar, "yue2nar.time_embd_frequency_size",           c.time_freq);
 
-	const int64_t vocab = model.get("token_embd.weight")->ne[1];
-	printf("load:    %.3f s (%zu tensors, %.1f MiB + %.1f MiB)\n",
-	       (now_us() - t_load0) / 1e6, model.tensors.size(),
-	       ggml_backend_buffer_get_size(model.abuf) / 1024.0 / 1024.0,
-	       ggml_backend_buffer_get_size(model.nbuf) / 1024.0 / 1024.0);
-	merge.report();
+	const int64_t embd = gguf_find_tensor(gc_ar, "token_embd.weight");
+	if (embd < 0)
+	{
+		die("missing tensor 'token_embd.weight' in '%s'", p.ar_model.c_str());
+	}
+	model.vocab = gguf_get_tensor_ne(gc_ar, embd)[1];
 	printf("config:  %d layers, n_embd %d, heads %d/%d x %d, eps %g, rope %g, shift %g, vocab %lld\n",
 	       c.n_layer, c.n_embd, c.n_head, c.n_head_kv, c.head_dim,
-	       (double) c.eps, (double) c.rope_base, (double) c.t_shift, (long long) vocab);
+	       (double) c.eps, (double) c.rope_base, (double) c.t_shift, (long long) model.vocab);
 	if (c.n_head % c.n_head_kv != 0)
 	{
 		die("n_head %d is not a multiple of n_head_kv %d", c.n_head, c.n_head_kv);
@@ -921,6 +1013,12 @@ static NarSession * nar_open(const NarParams & p)
 
 	gguf_free(gc_ar);
 	gguf_free(gc_nar);
+
+	if (!p.low_memory)
+	{
+		load_ar(*s, p);
+		load_nar(*s, p);
+	}
 	return s;
 }
 
@@ -930,11 +1028,58 @@ void nar_close(NarSession * s)
 	{
 		return;
 	}
-	ggml_free(s->model.ctx);
-	ggml_backend_buffer_free(s->model.abuf);
-	ggml_backend_buffer_free(s->model.nbuf);
+	drop_weights(s->model, s->model.ar);
+	drop_weights(s->model, s->model.nar);
+	drop_weights(s->model, s->model.norm);
 	ggml_backend_free(s->backend);
 	delete s;
+}
+
+// One pass of the ODE over frames [begin, end). [begin, keep) was made by the
+// piece before and is only context; [until, end) is look-ahead, made again by the
+// piece after, so that no kept frame sits next to a false end of song.
+struct Piece
+{
+	int64_t begin;
+	int64_t keep;
+	int64_t until;
+	int64_t end;
+};
+
+static std::vector<Piece> plan_pieces(int64_t T, int64_t size, int64_t overlap, int64_t tail)
+{
+	std::vector<Piece> out;
+	if (overlap + tail == 0)
+	{
+		// protocol.py:142-145
+		for (int64_t a = 0; a < T; a += size)
+		{
+			out.push_back({ a, a, std::min(a + size, T), std::min(a + size, T) });
+		}
+		return out;
+	}
+	if (T <= size)
+	{
+		return { { 0, 0, T, T } };
+	}
+	// As few pieces as fit, all the same length: a short last one would start
+	// from little more than its context.
+	const int64_t extra = overlap + tail;
+	if (size <= extra)
+	{
+		die("a piece of %lld frames has no room for %lld of overlap and look-ahead",
+		    (long long) size, (long long) extra);
+	}
+	const int64_t n    = (T - extra + size - extra - 1) / (size - extra);
+	const int64_t step = (T - extra + n - 1) / n;
+	for (int64_t i = 0; i < n; i++)
+	{
+		const int64_t a   = i * step;
+		const bool    last = i == n - 1;
+		out.push_back({ a, i == 0 ? 0 : a + overlap, last ? T : a + step + overlap,
+		                last ? T : a + step + extra });
+	}
+	return out;
 }
 
 int run_nar(const NarParams & p)
@@ -953,7 +1098,7 @@ int run_nar(const NarParams & p)
 	const ggml_backend_t backend = s->backend;
 	const Model &        model   = s->model;
 	const Config &       c       = model.cfg;
-	const int64_t        vocab   = model.get("token_embd.weight")->ne[1];
+	const int64_t        vocab   = model.vocab;
 
 	// inputs ----------------------------------------------------------------
 	// `yue2 song` passes the AR's tokens straight over; everyone else reads the
@@ -1058,21 +1203,19 @@ int run_nar(const NarParams & p)
 		die("prefix of %lld tokens leaves no acoustic context at --context %lld",
 		    (long long) P, (long long) p.context);
 	}
-	std::vector<std::pair<int64_t, int64_t>> ranges;
-	for (int64_t a = 0; a < T; a += size)
-	{
-		ranges.emplace_back(a, std::min(a + size, T));
-	}
+	const std::vector<Piece> pieces = p.piece_frames > 0
+		? plan_pieces(T, std::min(p.piece_frames, size), p.overlap_frames, p.tail_frames)
+		: plan_pieces(T, size, 0, 0);
 	printf("chunks:  %zu, size %lld (prefix %lld, frames %lld, steps %d)\n",
-	       ranges.size(), (long long) size, (long long) P, (long long) T, p.steps);
+	       pieces.size(), (long long) std::min(T, pieces[0].end), (long long) P, (long long) T, p.steps);
 
 	std::vector<float> out((size_t) T * c.latent_dim, 0.0f);
 	const int64_t t_all0 = now_us();
 
-	for (size_t ci = 0; ci < ranges.size(); ci++)
+	for (size_t ci = 0; ci < pieces.size(); ci++)
 	{
-		const int64_t a  = ranges[ci].first;
-		const int64_t bb = ranges[ci].second;
+		const int64_t a  = pieces[ci].begin;
+		const int64_t bb = pieces[ci].end;
 		const int64_t Tc = bb - a;
 		const int64_t ar_length  = P + Tc + 1;
 		const int64_t N          = Tc + 2;
@@ -1092,8 +1235,13 @@ int run_nar(const NarParams & p)
 		ids.push_back(MUSIC_END);
 
 		printf("chunk %zu/%zu: frames [%lld, %lld), ar_length %lld, nar_length %lld, S %lld\n",
-		       ci + 1, ranges.size(), (long long) a, (long long) bb,
+		       ci + 1, pieces.size(), (long long) a, (long long) bb,
 		       (long long) ar_length, (long long) N, (long long) S);
+
+		if (p.low_memory)
+		{
+			load_ar(*s, p);
+		}
 
 		KV kv;
 		kv_alloc(kv, c, backend, p.flash_attn, p.kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, S, N,
@@ -1164,6 +1312,12 @@ int run_nar(const NarParams & p)
 				dump_ar_kv(kv, c, 0,             ar_length, p.dump_dir + "/nar_ar_kv_l0.npy");
 				dump_ar_kv(kv, c, c.n_layer - 1, ar_length, p.dump_dir + "/nar_ar_kv_l27.npy");
 			}
+		}
+
+		if (p.low_memory)
+		{
+			drop_ar(*s);
+			load_nar(*s, p);
 		}
 
 		// ---- phase B: the ODE ----
@@ -1240,6 +1394,18 @@ int run_nar(const NarParams & p)
 			}
 		};
 
+		// The frames an earlier piece already made are held on their own path,
+		// x_t = (1 - t) x0 + t noise, so the new ones grow out of them.
+		const int64_t held = pieces[ci].keep - a;
+		auto hold = [&](std::vector<float> & x, double t)
+		{
+			for (int64_t i = 0; i < held * D; i++)
+			{
+				const size_t at = (size_t) (a * D + i);
+				x[(size_t) i] = (float) (1.0 - t) * out[at] + (float) t * noise.data[at];
+			}
+		};
+
 		// nar.py:169-198 — midpoint (RK2), integrating backwards from t = 1.
 		const double dt = 1.0 / p.steps;
 		std::vector<double> raws;
@@ -1256,11 +1422,13 @@ int run_nar(const NarParams & p)
 			{
 				mid[i] = state[i] - vel[i] * (float) (dt / 2);
 			}
+			hold(mid, t - dt / 2);
 			velocity(mid, raw2, vel);
 			for (size_t i = 0; i < state.size(); i++)
 			{
 				state[i] = state[i] - vel[i] * (float) dt;
 			}
+			hold(state, t - dt);
 		}
 
 		for (size_t i = 0; i < state.size(); i++)
@@ -1270,7 +1438,8 @@ int run_nar(const NarParams & p)
 				die("chunk %zu produced non-finite latents", ci);
 			}
 		}
-		memcpy(&out[(size_t) a * D], state.data(), (size_t) Tc * D * sizeof(float));
+		memcpy(&out[(size_t) (a + held) * D], &state[(size_t) (held * D)],
+		       (size_t) (pieces[ci].until - a - held) * D * sizeof(float));
 
 		printf("         ode %.3f s, %d evals, %.3f s/eval, %.3f s/step\n",
 		       ode_us / 1e6, n_eval, ode_us / 1e6 / n_eval, ode_us / 1e6 / p.steps);
@@ -1284,6 +1453,11 @@ int run_nar(const NarParams & p)
 		ggml_gallocr_free(ga);
 		g.free_all();
 		kv.free_all();
+		if (p.low_memory)
+		{
+			drop_weights(s->model, s->model.nar);
+			drop_weights(s->model, s->model.norm);
+		}
 	}
 
 	printf("total:   %.3f s for %lld frames\n", (now_us() - t_all0) / 1e6, (long long) T);
