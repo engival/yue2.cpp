@@ -979,6 +979,36 @@ F32 path (66.0 dB); 7900 XTX 52 s with `--flash-attn --vk-f16-matmul` (29.3 dB)
 or 124 s exact. torch ROCm bf16 on the same AMD card: 46 s. Details in
 `src/STATUS_NAR.md` and `src/STATUS_NAR_PERF.md`.
 
+### Small cards and long songs (`--low-memory`)
+
+`yue2 song`, `batch` and `render` take `--low-memory`. Measured on a 7900 XTX with
+the default GGUFs, process VRAM in GiB:
+
+| | default | `--low-memory` |
+|---|---|---|
+| NAR, 3:38 song | 6.9, 25 s | 3.6, 28 s |
+| NAR, 6:23 song | 8.7, 70 s | 3.9, 57 s |
+| writing the song (AR, one slot) | 3.6 | 3.6 |
+| VAE | 4.2 | 1.9 |
+
+It does three things:
+
+- **One set of weights at a time.** The NAR stage needs the AR weights (2.1 GiB) only
+  for its prefill, so they leave the card before the ODE. The latent is bit-identical.
+- **Pieces of 90 s.** The NAR's cache and attention grow with the song. Each piece
+  starts on the last 10 s of the piece before it, held fixed while the new part is
+  made, and runs 2 s past what is kept of it. The words, the notes and the timing come
+  from the semantic tokens and stay as they are; the fine detail of the sound differs
+  from a one-piece render. `--piece SECONDS` sets the length (`0` = whole song); it also works
+  without `--low-memory`, where it saves time on a slow card. `--overlap SECONDS` (default 10)
+  is how much of the song so far each piece hears: more costs time, not memory. A song that fits in one
+  piece is not cut.
+- **Smaller VAE tiles**, 96 dB from the default decode.
+
+`yue2 nar` takes `--low-memory`, `--piece`, `--overlap` (default 10) and `--lookahead`
+(default 2), all in seconds; there `--low-memory` alone does not cut the song. With `batch`,
+`--parallel` still decides the AR's memory: use `--parallel 1` on a small card.
+
 ### Trying a NAR LoRA (`--nar-lora`)
 
 `yue2 song`, `yue2 batch` and `yue2-nar` take `--nar-lora LORA.safetensors[:S]`,
