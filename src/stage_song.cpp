@@ -149,7 +149,7 @@ void usage(const char * argv0)
 	        "usage: %s --request R.json --out X.flac|X.opus [--artifacts DIR] [--seed N]\n"
 	        "        [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--noise FILE] [--steps 16]\n"
-	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
+	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
 	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
@@ -163,7 +163,7 @@ void usage_batch(const char * argv0)
 	        "usage: %s --jobs jobs.json [--parallel N] [--summary FILE]\n"
 	        "        [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf] [--seed N]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16]\n"
-	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
+	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
 	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
@@ -183,7 +183,7 @@ void usage_render(const char * argv0)
 	fprintf(stderr,
 	        "usage: %s [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16] [--threads N]\n"
-	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
+	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]] [--no-tags] [--opus-bitrate 160]\n"
 	        "stdin: one {\"artifacts\": DIR, \"out\": X.flac|X.opus} per line, each DIR left by\n"
 	        "`yue2 batch --ar-only`; prints \"rendered: SECONDS DIR\" after each one\n", argv0);
@@ -371,23 +371,19 @@ json json_draft(const DraftParams & d, const std::string & sha, const std::strin
 	return out;
 }
 
-int64_t piece_frames(const BatchParams & p)
-{
-	return p.piece_frames >= 0 ? p.piece_frames : p.low_memory ? LOW_MEMORY_PIECE : 0;
-}
-
 // config.json, minus the fields that only meant something under torch (see
 // src/STATUS_SINGLE.md for the list of drops).
 void write_config(const std::string & dir, const BatchParams & p, const ArResult & ar,
-	const json & draft, const VaeModelInfo & vinfo, const std::string & ar_device)
+	const json & draft, const VaeModelInfo & vinfo, const std::string & ar_device, const NarPlan & plan)
 {
 	json gen = json::object();
 	gen["ode_steps"]  = p.steps;
 	gen["ode_method"] = "midpoint";
 	gen["context"]    = 24576;
-	if (piece_frames(p) > 0)
+	gen["low_memory"] = plan.low_memory;
+	if (plan.piece_frames > 0)
 	{
-		gen["piece_seconds"] = piece_frames(p) / 25.0;
+		gen["piece_seconds"] = plan.piece_frames / 25.0;
 		gen["overlap_seconds"] = p.overlap_frames / 25.0;
 	}
 	gen["version"]    = "yue2-native-v1";
@@ -556,8 +552,8 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.steps = atoi(need(argc, argv, i));
 		} else if (a == "--nar-f32") {
 			p.nar_f32 = true;
-		} else if (a == "--low-memory") {
-			p.low_memory = true;
+		} else if (a.rfind("--low-memory", 0) == 0) {
+			p.low_memory = parse_low_memory(a);
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
 		} else if (a == "--overlap") {
@@ -655,8 +651,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			}
 		} else if (a == "--nar-f32") {
 			p.nar_f32 = true;
-		} else if (a == "--low-memory") {
-			p.low_memory = true;
+		} else if (a.rfind("--low-memory", 0) == 0) {
+			p.low_memory = parse_low_memory(a);
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
 		} else if (a == "--overlap") {
@@ -830,7 +826,15 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 	nar.steps     = p.steps;
 	nar.nar_lora  = p.nar_lora;
 	nar.low_memory   = p.low_memory;
-	nar.piece_frames = piece_frames(p);
+	nar.piece_frames = p.piece_frames >= 0 ? p.piece_frames
+		: p.low_memory == LowMemory::on ? LOW_MEMORY_PIECE : 0;
+	nar.auto_piece   = p.piece_frames >= 0 ? 0 : LOW_MEMORY_PIECE;
+	if (keep != nullptr)
+	{
+		nar.beside_weights = (int64_t) 4300 << 20;   // the VAE at its default tiles
+	}
+	NarPlan plan;
+	nar.plan = &plan;
 	nar.overlap_frames = p.overlap_frames;
 	nar.prefix_in = &ar.prefix_sem;
 	nar.codec_in  = &ar.codes;
@@ -860,7 +864,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 	vae.threads       = p.threads;
 	vae.vk_f16_matmul = nar.vk_f16_matmul;
 	vae.opus_bitrate  = p.opus_bitrate;
-	if (p.low_memory)
+	if (plan.low_memory)
 	{
 		vae.core_frames = 128;   // 1.9 GiB instead of 4.2; 96 dB from the default's output
 	}
@@ -880,7 +884,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 
 	const double  e2e_seconds   = now_seconds() - t0;
 	const int64_t audio_samples = (int64_t) DOWNSAMPLING * frames - (vinfo.ruach ? 0 : 64);
-	write_config(dir, p, ar, draft, vinfo, ar_device);
+	write_config(dir, p, ar, draft, vinfo, ar_device, plan);
 	write_result(dir, ar, card, audio_samples, nar_seconds, vae_seconds, e2e_seconds);
 
 	printf("%stotal:   abc %.1f s, semantic %.1f s, nar %.1f s, vae %.1f s\n", tag.c_str(),
@@ -1341,8 +1345,8 @@ BatchParams parse_render_args(const char * argv0, int argc, char ** argv)
 			p.threads = atoi(need(argc, argv, i));
 		} else if (a == "--nar-f32") {
 			p.nar_f32 = true;
-		} else if (a == "--low-memory") {
-			p.low_memory = true;
+		} else if (a.rfind("--low-memory", 0) == 0) {
+			p.low_memory = parse_low_memory(a);
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
 		} else if (a == "--overlap") {

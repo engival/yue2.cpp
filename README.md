@@ -981,7 +981,15 @@ or 124 s exact. torch ROCm bf16 on the same AMD card: 46 s. Details in
 
 ### Small cards and long songs (`--low-memory`)
 
-`yue2 song`, `batch` and `render` take `--low-memory`. Measured on a 7900 XTX with
+`yue2 song`, `batch` and `render` look at the free VRAM before each song's NAR and take the
+first of these that fits: everything loaded; one set of weights at a time (same sound, 3 s
+slower); that and the song in pieces. They print the choice (`memory: ...`), and `config.json` has it as
+`low_memory` and `piece_seconds`. A driver without `VK_EXT_memory_budget` reports the whole card as
+free, and a program that takes memory after the check is not seen: then use `--low-memory`, which does
+all of the below without looking. `--low-memory=off` keeps everything loaded. A song that was cut
+sounds slightly different from the same seed uncut; `--piece 0` forbids cutting.
+
+Writing the song needs about 3.6 GiB at any setting. Measured on a 7900 XTX with
 the default GGUFs, process VRAM in GiB:
 
 | | default | `--low-memory` |
@@ -1005,7 +1013,7 @@ It does three things:
   piece is not cut.
 - **Smaller VAE tiles**, 96 dB from the default decode.
 
-`yue2 nar` takes `--low-memory`, `--piece`, `--overlap` (default 10) and `--lookahead`
+`yue2 nar` takes `--low-memory` (off by default, `=auto` as above), `--piece`, `--overlap` (default 10) and `--lookahead`
 (default 2), all in seconds; there `--low-memory` alone does not cut the song. With `batch`,
 `--parallel` still decides the AR's memory: use `--parallel 1` on a small card.
 

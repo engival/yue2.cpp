@@ -3,6 +3,7 @@
 #pragma once
 
 #include "stage_ar.hpp"
+#include "stage_nar.hpp"
 
 #include "common/lora.hpp"
 #include "common/opus.hpp"
@@ -26,8 +27,8 @@ struct SongParams
 	bool        has_seed = false;
 	uint64_t    seed     = 0;
 	bool        nar_f32  = false;
-	bool        low_memory   = false;
-	int64_t     piece_frames = -1;   // NarParams::piece_frames; -1 = 0, or LOW_MEMORY_PIECE with low_memory
+	LowMemory   low_memory   = LowMemory::automatic;
+	int64_t     piece_frames = -1;   // NarParams::piece_frames; -1 = as low_memory has it
 	int64_t     overlap_frames = 250; // NarParams::overlap_frames
 	bool        guidance_trace = false;   // --guidance-trace, needs --artifacts to land in
 	bool        cursor_trace = true;      // --no-cursor-trace: no cursor_trace.npy in the artifacts
@@ -59,8 +60,8 @@ struct BatchParams
 	bool        has_seed = false;   // the default seed for jobs that name none
 	uint64_t    seed     = 0;
 	bool        nar_f32  = false;
-	bool        low_memory   = false;
-	int64_t     piece_frames = -1;   // NarParams::piece_frames; -1 = 0, or LOW_MEMORY_PIECE with low_memory
+	LowMemory   low_memory   = LowMemory::automatic;
+	int64_t     piece_frames = -1;   // NarParams::piece_frames; -1 = as low_memory has it
 	int64_t     overlap_frames = 250; // NarParams::overlap_frames
 	bool        continue_on_error = false;
 	bool        stop_runaway = false;   // --stop-runaway: a stuck score ends its song, SPEC_BATCH §3.5
