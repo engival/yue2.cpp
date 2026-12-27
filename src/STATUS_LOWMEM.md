@@ -33,6 +33,22 @@ for 90/10/2; hard cuts 75th-96th), the spectral step in the audio is no bigger t
 place of the one-piece render, and the level changes there match it. Any cut render is about
 0.5 (relative RMS) from the one-piece latent, everywhere, not only near the cuts.
 
+RX 580 8 GB, the whole of `yue2 song` on the 3:38 song: 553 s with `--low-memory`, 750 s without; the process
+peaks at 3711 MiB (writing), 3672 (NAR), 2097 (VAE), the NAR at 428 s instead of 627. Same tokens.
+
+The singer: two takes with a voice that is hard to keep (3:55 and 5:22). ERes2Net cosine of the vocal stem, 3 s
+windows, against the same place of the one-piece render:
+
+| | 3:55 take | 5:22 take |
+|---|---|---|
+| pieces, overlap 0 | 0.93-0.94 | 0.88-0.91 |
+| pieces, overlap 10 | 0.94-0.95 | 0.89-0.93 |
+| pieces, overlap 30 / 45 | 0.93-0.95 | |
+| one piece, another noise seed | 0.83-0.84 | 0.78-0.81 |
+| other places of the same render | 0.41 | 0.48 |
+
+No drift from the opening voice in later pieces, at any overlap. The voice comes with the semantic tokens.
+
 ## Limits
 
 - The floor is about 3.7 GiB: NAR weights 2.7 + cache, and the AR stage at 2.1 + 1.44
