@@ -49,6 +49,24 @@ windows, against the same place of the one-piece render:
 
 No drift from the opening voice in later pieces, at any overlap. The voice comes with the semantic tokens.
 
+## The automatic choice
+
+`pick_plan` in `src/stage_nar.cpp`, once per song when its length is known. Free memory is
+`ggml_backend_dev_memory` (plus weights `render` still has loaded); the need is weights + `piece_bytes` +
+512 MiB. For the 3:38 song that is 6.8 GiB before the margin, 6.9 measured. `render` also counts 4.2 GiB
+for a VAE beside loaded weights.
+
+7900 XTX, another process holding the rest of the card:
+
+| free | choice | latent |
+|---|---|---|
+| 22.1 GiB | everything loaded | as master |
+| 5.9 | one set of weights at a time | as master |
+| 4.5 | and pieces | as `--low-memory --piece 90` |
+
+`render`, three times the same tokens with memory taken before the second and given back before the third:
+loaded, swapped, loaded; three identical latents. The CPU backend never swaps or cuts.
+
 ## Limits
 
 - The floor is about 3.7 GiB: NAR weights 2.7 + cache, and the AR stage at 2.1 + 1.44

@@ -71,6 +71,7 @@ struct Weights
 {
 	ggml_context *        ctx = nullptr;
 	ggml_backend_buffer_t buf = nullptr;
+	int64_t               bytes = 0;   // on the device when loaded, from the header
 };
 
 struct Model
@@ -238,7 +239,8 @@ static void drop_weights(Model & model, Weights & w)
 	}
 	ggml_backend_buffer_free(w.buf);
 	ggml_free(w.ctx);
-	w = Weights();
+	w.ctx = nullptr;
+	w.buf = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +633,7 @@ static void usage(const char * argv0)
 		"usage: %s --ar yue2-ar-f16.gguf -m yue2-nar-f16.gguf\n"
 		"           (--artifacts DIR | --prefix prefix.npy --codec semantic.npy)\n"
 		"           (--noise noise.npy | --seed N) -o latent.npy\n"
-		"           [--steps 16] [--context 24576] [--low-memory]\n"
+		"           [--steps 16] [--context 24576] [--low-memory[=auto|on|off]]\n"
 		"           [--piece SECONDS [--overlap SECONDS] [--lookahead SECONDS]]\n"
 		"           [--query-chunk 1024] [--prefill-block 512]\n"
 		"           [--gpu N] [--cpu] [--threads N]\n"
@@ -741,6 +743,23 @@ static bool json_int(const std::string & path, const char * key, long long & out
 
 } // namespace
 
+LowMemory parse_low_memory(const std::string & arg)
+{
+	if (arg == "--low-memory" || arg == "--low-memory=on")
+	{
+		return LowMemory::on;
+	}
+	if (arg == "--low-memory=off")
+	{
+		return LowMemory::off;
+	}
+	if (arg != "--low-memory=auto")
+	{
+		die("%s: expected --low-memory, or --low-memory= with auto, on or off", arg.c_str());
+	}
+	return LowMemory::automatic;
+}
+
 int64_t parse_seconds(const char * flag, const char * value)
 {
 	char * rest = nullptr;
@@ -790,8 +809,8 @@ NarParams parse_nar_args(const char * argv0, int argc, char ** argv)
 			p.steps = atoi(need(argc, argv, i));
 		} else if (a == "--context") {
 			p.context = atoll(need(argc, argv, i));
-		} else if (a == "--low-memory") {
-			p.low_memory = true;
+		} else if (a.rfind("--low-memory", 0) == 0) {
+			p.low_memory = parse_low_memory(a);
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
 		} else if (a == "--overlap") {
@@ -905,11 +924,24 @@ static gguf_context * open_header(const std::string & path)
 	return gc;
 }
 
+static int64_t weight_bytes(const gguf_context * gc, bool widen_f16)
+{
+	int64_t sum = 0;
+	for (int64_t i = 0; i < gguf_get_n_tensors(gc); i++)
+	{
+		const bool widened = widen_f16 && gguf_get_tensor_type(gc, i) == GGML_TYPE_F16;
+		sum += (int64_t) gguf_get_tensor_size(gc, i) * (widened ? 2 : 1);
+	}
+	return sum;
+}
+
 static void load_ar(NarSession & s, const NarParams & p)
 {
 	const int64_t t0 = now_us();
 	drop_weights(s.model, s.model.norm);
+	const int64_t bytes = s.model.ar.bytes;
 	s.model.ar = load_gguf(p.ar_model.c_str(), "qwen3", s.backend, s.model, p.widen_f16, nullptr);
+	s.model.ar.bytes = bytes;
 	printf("load:    AR  %.3f s, %.1f MiB\n", (now_us() - t0) / 1e6,
 	       ggml_backend_buffer_get_size(s.model.ar.buf) / 1024.0 / 1024.0);
 }
@@ -919,8 +951,10 @@ static void load_nar(NarSession & s, const NarParams & p)
 	const int64_t t0 = now_us();
 	lora::Merge   merge;
 	merge.load(p.nar_lora);
+	const int64_t bytes = s.model.nar.bytes;
 	s.model.nar = load_gguf(p.model.c_str(), "yue2-nar", s.backend, s.model, p.widen_f16,
 	                        merge.empty() ? nullptr : &merge);
+	s.model.nar.bytes = bytes;
 	printf("load:    NAR %.3f s, %.1f MiB\n", (now_us() - t0) / 1e6,
 	       ggml_backend_buffer_get_size(s.model.nar.buf) / 1024.0 / 1024.0);
 	merge.report();
@@ -1011,14 +1045,10 @@ static NarSession * nar_open(const NarParams & p)
 		die("n_head %d is not a multiple of n_head_kv %d", c.n_head, c.n_head_kv);
 	}
 
+	model.ar.bytes  = weight_bytes(gc_ar,  p.widen_f16);
+	model.nar.bytes = weight_bytes(gc_nar, p.widen_f16);
 	gguf_free(gc_ar);
 	gguf_free(gc_nar);
-
-	if (!p.low_memory)
-	{
-		load_ar(*s, p);
-		load_nar(*s, p);
-	}
 	return s;
 }
 
@@ -1080,6 +1110,82 @@ static std::vector<Piece> plan_pieces(int64_t T, int64_t size, int64_t overlap, 
 		                last ? T : a + step + extra });
 	}
 	return out;
+}
+
+// Cache and velocity graph of one piece of Tc frames, within a few percent of what
+// kv_alloc() and gallocr end up with (src/STATUS_LOWMEM.md).
+static int64_t piece_bytes(const NarParams & p, const Config & c, int64_t P, int64_t Tc)
+{
+	const int64_t N    = Tc + 2;
+	const int64_t S    = P + Tc + 1 + N;
+	const int64_t kv   = 2 * S * c.n_layer * c.head_dim * c.n_head_kv * (p.kv_f16 ? 2 : 4);
+	const int64_t rest = N * 88 * 1024;
+	if (p.flash_attn)
+	{
+		return kv + rest + S * N * 2;
+	}
+	const int64_t tile = p.query_chunk > 0 ? std::min(N, p.query_chunk) : N;
+	return kv + rest + S * tile * c.n_head * 4;
+}
+
+// LowMemory::automatic -> what this song gets, from the memory free right now.
+static NarPlan pick_plan(const NarParams & p, const NarSession & s, int64_t P, int64_t T)
+{
+	static const int64_t MARGIN = (int64_t) 512 << 20;
+
+	const ggml_backend_dev_t dev = ggml_backend_get_device(s.backend);
+	if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)
+	{
+		return { false, p.piece_frames };
+	}
+	size_t free_bytes  = 0;
+	size_t total_bytes = 0;
+	ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+	if (total_bytes == 0)
+	{
+		printf("memory:  the driver does not say what is free; everything stays loaded\n");
+		return { false, p.piece_frames };
+	}
+
+	const Model & m = s.model;
+	// Weights a former song left loaded are ours to use or to drop.
+	int64_t have = (int64_t) free_bytes;
+	for (const Weights * w : { &m.ar, &m.nar })
+	{
+		have += w->buf != nullptr ? w->bytes : 0;
+	}
+	const int64_t both  = m.ar.bytes + m.nar.bytes;
+	const int64_t one   = std::max(m.ar.bytes, m.nar.bytes);
+	const int64_t whole = piece_bytes(p, m.cfg, P, p.piece_frames > 0 ? std::min(T, p.piece_frames) : T);
+
+	NarPlan       plan = { false, p.piece_frames };
+	int64_t       need = both + std::max(whole, p.beside_weights) + MARGIN;
+	const char *  what = "everything stays loaded";
+	const int64_t need_all = need;
+	if (need > have)
+	{
+		plan.low_memory = true;
+		need = one + whole + MARGIN;
+		what = "one set of weights at a time";
+		if (need > have && p.piece_frames == 0 && p.auto_piece > 0 && p.auto_piece < T)
+		{
+			plan.piece_frames = p.auto_piece;
+			need = one + piece_bytes(p, m.cfg, P, p.auto_piece) + MARGIN;
+			what = "one set of weights at a time, and the song in pieces";
+		}
+	}
+	const double G = 1024.0 * 1024.0 * 1024.0;
+	printf("memory:  %.1f GiB free, %.1f wanted for this song: %s", have / G, need_all / G, what);
+	if (plan.low_memory)
+	{
+		printf(" (%.1f)", need / G);
+	}
+	printf("\n");
+	if (need > have)
+	{
+		printf("memory:  that may still not fit; trying\n");
+	}
+	return plan;
 }
 
 int run_nar(const NarParams & p)
@@ -1203,8 +1309,29 @@ int run_nar(const NarParams & p)
 		die("prefix of %lld tokens leaves no acoustic context at --context %lld",
 		    (long long) P, (long long) p.context);
 	}
-	const std::vector<Piece> pieces = p.piece_frames > 0
-		? plan_pieces(T, std::min(p.piece_frames, size), p.overlap_frames, p.tail_frames)
+	const NarPlan plan = p.low_memory == LowMemory::automatic
+		? pick_plan(p, *s, P, T)
+		: NarPlan { p.low_memory == LowMemory::on, p.piece_frames };
+	if (p.plan != nullptr)
+	{
+		*p.plan = plan;
+	}
+	if (plan.low_memory)
+	{
+		drop_weights(s->model, s->model.ar);
+		drop_weights(s->model, s->model.nar);
+	} else {
+		if (s->model.ar.buf == nullptr)
+		{
+			load_ar(*s, p);
+		}
+		if (s->model.nar.buf == nullptr)
+		{
+			load_nar(*s, p);
+		}
+	}
+	const std::vector<Piece> pieces = plan.piece_frames > 0
+		? plan_pieces(T, std::min(plan.piece_frames, size), p.overlap_frames, p.tail_frames)
 		: plan_pieces(T, size, 0, 0);
 	printf("chunks:  %zu, size %lld (prefix %lld, frames %lld, steps %d)\n",
 	       pieces.size(), (long long) std::min(T, pieces[0].end), (long long) P, (long long) T, p.steps);
@@ -1238,7 +1365,7 @@ int run_nar(const NarParams & p)
 		       ci + 1, pieces.size(), (long long) a, (long long) bb,
 		       (long long) ar_length, (long long) N, (long long) S);
 
-		if (p.low_memory)
+		if (plan.low_memory)
 		{
 			load_ar(*s, p);
 		}
@@ -1314,7 +1441,7 @@ int run_nar(const NarParams & p)
 			}
 		}
 
-		if (p.low_memory)
+		if (plan.low_memory)
 		{
 			drop_ar(*s);
 			load_nar(*s, p);
@@ -1453,7 +1580,7 @@ int run_nar(const NarParams & p)
 		ggml_gallocr_free(ga);
 		g.free_all();
 		kv.free_all();
-		if (p.low_memory)
+		if (plan.low_memory)
 		{
 			drop_weights(s->model, s->model.nar);
 			drop_weights(s->model, s->model.norm);
