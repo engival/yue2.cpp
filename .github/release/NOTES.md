@@ -2,6 +2,9 @@
 
 ## New since v0.1.1
 
+- **Small cards and long songs.** `song`, `batch` and `render` look at the free VRAM before each song's audio stage and keep everything loaded, or hold one set of weights at a time (same sound), or also render the song in overlapping 90 s pieces. `--low-memory` asks for the last one directly: about 3.7 GiB for a song of any length. `--low-memory=off` keeps the old behaviour. A song rendered in pieces differs in the fine detail from the same seed in one piece.
+- An **RX 580 8 GB** makes full songs: 90 s of music in 194 s, a 3:38 song in 750 s, or 553 s with `--low-memory`.
+- **Lyric and score cursors**: with `--artifacts`, each song also gets `cursor_trace.npy` and `cursor_map.json`, which say which word and which note of the score every frame is on. `--live-cursor` shows the word on screen while the song is being written.
 - **`"score_key"`** forces the key of the written score, beside the existing `"score_tempo"`. **`"score_temperature"`** sets the sampling temperature of the score phase, for example to write a new ending after cutting a score that got stuck. The README now has one table of all request options.
 - **`--stop-runaway`** (`song`, `batch`, `ar`): a song whose score gets stuck (50 bars without a sung note, or nearly at the token limit) is stopped before any audio is rendered. Its score is kept and the rest of the batch goes on. Off by default.
 - **Two GPUs**: `yue2 batch --ar-only` writes the tokens on one card while `yue2 render` turns finished ones into audio on the other.
@@ -36,7 +39,8 @@ The first `yue2 song` converts the Hugging Face weights to GGUF next to the bina
 ## Known limits
 
 - The Windows build is CI-built; it is tested on real hardware only through user reports. Please open an issue, good or bad.
-- Tested on Linux with AMD (RADV) and Intel (ANV) GPUs. On NVIDIA (Windows), the AR stage has been reported working (#4); a full render is not confirmed yet.
+- Tested on Linux with an RX 7900 XTX and an RX 580 (RADV) and an Intel Arc Pro B70 (ANV). On NVIDIA (Windows), the AR stage has been reported working (#4); a full render is not confirmed yet.
+- Free VRAM is read from the driver (`VK_EXT_memory_budget`); a driver without it reports the whole card as free. If a song runs out of memory, use `--low-memory`.
 - The release builds write FLAC only; Opus output needs a build from source with libopusenc.
 
 ## Licences
