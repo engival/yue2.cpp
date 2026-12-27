@@ -1000,7 +1000,8 @@ It does three things:
   made, and runs 2 s past what is kept of it. The words, the notes and the timing come
   from the semantic tokens and stay as they are; the fine detail of the sound differs
   from a one-piece render. `--piece SECONDS` sets the length (`0` = whole song); it also works
-  without `--low-memory`, where it saves time on a slow card. A song that fits in one
+  without `--low-memory`, where it saves time on a slow card. `--overlap SECONDS` (default 10)
+  is how much of the song so far each piece hears: more costs time, not memory. A song that fits in one
   piece is not cut.
 - **Smaller VAE tiles**, 96 dB from the default decode.
 

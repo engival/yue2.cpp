@@ -149,7 +149,7 @@ void usage(const char * argv0)
 	        "usage: %s --request R.json --out X.flac|X.opus [--artifacts DIR] [--seed N]\n"
 	        "        [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--noise FILE] [--steps 16]\n"
-	        "        [--low-memory] [--piece SECONDS]\n"
+	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
 	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
@@ -163,7 +163,7 @@ void usage_batch(const char * argv0)
 	        "usage: %s --jobs jobs.json [--parallel N] [--summary FILE]\n"
 	        "        [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf] [--seed N]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16]\n"
-	        "        [--low-memory] [--piece SECONDS]\n"
+	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
 	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
@@ -183,7 +183,7 @@ void usage_render(const char * argv0)
 	fprintf(stderr,
 	        "usage: %s [--ar AR.gguf] [--nar NAR.gguf] [--vae VAE.gguf]\n"
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16] [--threads N]\n"
-	        "        [--low-memory] [--piece SECONDS]\n"
+	        "        [--low-memory] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]] [--no-tags] [--opus-bitrate 160]\n"
 	        "stdin: one {\"artifacts\": DIR, \"out\": X.flac|X.opus} per line, each DIR left by\n"
 	        "`yue2 batch --ar-only`; prints \"rendered: SECONDS DIR\" after each one\n", argv0);
@@ -388,6 +388,7 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	if (piece_frames(p) > 0)
 	{
 		gen["piece_seconds"] = piece_frames(p) / 25.0;
+		gen["overlap_seconds"] = p.overlap_frames / 25.0;
 	}
 	gen["version"]    = "yue2-native-v1";
 
@@ -559,6 +560,8 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.low_memory = true;
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
+		} else if (a == "--overlap") {
+			p.overlap_frames = parse_seconds("--overlap", need(argc, argv, i));
 		} else if (a == "--nar-lora") {
 			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
 		} else if (a == "--stop-runaway") {
@@ -656,6 +659,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.low_memory = true;
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
+		} else if (a == "--overlap") {
+			p.overlap_frames = parse_seconds("--overlap", need(argc, argv, i));
 		} else if (a == "--nar-lora") {
 			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
 		} else if (a == "--continue-on-error") {
@@ -826,6 +831,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 	nar.nar_lora  = p.nar_lora;
 	nar.low_memory   = p.low_memory;
 	nar.piece_frames = piece_frames(p);
+	nar.overlap_frames = p.overlap_frames;
 	nar.prefix_in = &ar.prefix_sem;
 	nar.codec_in  = &ar.codes;
 	nar.noise_in  = &noise_data;
@@ -1339,6 +1345,8 @@ BatchParams parse_render_args(const char * argv0, int argc, char ** argv)
 			p.low_memory = true;
 		} else if (a == "--piece") {
 			p.piece_frames = parse_seconds("--piece", need(argc, argv, i));
+		} else if (a == "--overlap") {
+			p.overlap_frames = parse_seconds("--overlap", need(argc, argv, i));
 		} else if (a == "--nar-lora") {
 			p.nar_lora.push_back(lora::parse_arg(need(argc, argv, i)));
 		} else if (a == "--no-tags") {
@@ -1428,6 +1436,7 @@ int run_song(const SongParams & p)
 	bp.nar_f32   = p.nar_f32;
 	bp.low_memory   = p.low_memory;
 	bp.piece_frames = p.piece_frames;
+	bp.overlap_frames = p.overlap_frames;
 	bp.nar_lora  = p.nar_lora;
 	bp.guidance_trace = p.guidance_trace;
 	bp.cursor_trace   = p.cursor_trace;
