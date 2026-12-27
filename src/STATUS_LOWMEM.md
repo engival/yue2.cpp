@@ -67,6 +67,9 @@ for a VAE beside loaded weights.
 `render`, three times the same tokens with memory taken before the second and given back before the third:
 loaded, swapped, loaded; three identical latents. The CPU backend never swaps or cuts.
 
+RX 580: 7.1 GiB free on an idle desktop, so the 3:38 song swaps and a 1:30 one stays loaded. A process that has
+just exited can hold its memory for up to half a second, hence the second reading when a song does not seem to fit.
+
 ## Limits
 
 - The floor is about 3.7 GiB: NAR weights 2.7 + cache, and the AR stage at 2.1 + 1.44

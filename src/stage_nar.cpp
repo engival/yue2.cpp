@@ -23,6 +23,7 @@
 #include "npy.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Private to this translation unit: stage_ar/stage_nar/stage_vae each have
@@ -1149,10 +1151,10 @@ static NarPlan pick_plan(const NarParams & p, const NarSession & s, int64_t P, i
 
 	const Model & m = s.model;
 	// Weights a former song left loaded are ours to use or to drop.
-	int64_t have = (int64_t) free_bytes;
+	int64_t loaded = 0;
 	for (const Weights * w : { &m.ar, &m.nar })
 	{
-		have += w->buf != nullptr ? w->bytes : 0;
+		loaded += w->buf != nullptr ? w->bytes : 0;
 	}
 	const int64_t both  = m.ar.bytes + m.nar.bytes;
 	const int64_t one   = std::max(m.ar.bytes, m.nar.bytes);
@@ -1162,6 +1164,16 @@ static NarPlan pick_plan(const NarParams & p, const NarSession & s, int64_t P, i
 	int64_t       need = both + std::max(whole, p.beside_weights) + MARGIN;
 	const char *  what = "everything stays loaded";
 	const int64_t need_all = need;
+
+	// A stage or a program that has just ended can hold its memory for up to half a
+	// second more (RX 580), so a card that looks full is asked again for a second.
+	int64_t have = (int64_t) free_bytes + loaded;
+	for (int i = 0; i < 10 && need > have && need <= (int64_t) total_bytes; i++)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+		have = (int64_t) free_bytes + loaded;
+	}
 	if (need > have)
 	{
 		plan.low_memory = true;
