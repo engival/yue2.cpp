@@ -43,8 +43,9 @@ to convert or render; the few optional helper scripts that are Python need only
 numpy.
 All paths below are relative to the repo root.
 
-**Tested on** one box only: Slackware64-current (Linux), an AMD Radeon RX 7900
-XTX (RADV) and an Intel Arc Pro B70 (ANV), both through ggml's Vulkan backend.
+**Tested on** two Slackware64-current (Linux) boxes: one with an AMD Radeon RX 7900
+XTX (RADV) and an Intel Arc Pro B70 (ANV), one with an AMD Radeon RX 580 8 GB
+(RADV), all through ggml's Vulkan backend.
 **Not tested:** NVIDIA, Windows, macOS, or any backend other than Vulkan. The
 code has no platform-specific parts beyond `/proc/self/exe` (used to find the
 GGUFs next to the binary), so other Vulkan setups may well work; reports either
@@ -153,7 +154,8 @@ build/yue2 song --request song.json --out song.flac --gpu 0
 
 `--gpu N` picks the Vulkan device (and with it the NAR's flags). Measured on an
 Intel Arc B70: 200 s for 340 s of audio (abc 31 s, semantic 84 s, NAR 78 s,
-VAE 6.8 s); a 7900 XTX is roughly 1.7× as fast (VAE of a 191 s song: 1.9 s vs 3.3 s). The
+VAE 6.8 s); a 7900 XTX is roughly 1.7× as fast (VAE of a 191 s song: 1.9 s vs 3.3 s).
+An RX 580 8 GB makes full songs too, at 2-3.5 s per second of audio ("Small cards and long songs"). The
 **first** Vulkan run spends ~16 min compiling RADV pipelines; later runs start in
 under a second.
 
@@ -999,7 +1001,20 @@ the default GGUFs, process VRAM in GiB:
 | writing the song (AR, one slot) | 3.6 | 3.6 |
 | VAE | 4.2 | 1.9 |
 
-It does three things:
+On an RX 580 8 GB (2017; no fp16, no cooperative matrix; Mesa 26.0, a desktop on the same card), the whole of
+`yue2 song`:
+
+| song | | time | NAR alone |
+|---|---|---|---|
+| 1:30 | everything loaded | 194 s | |
+| 3:38 | everything loaded | 750 s | 627 s |
+| 3:38 | `--low-memory`, 90 s pieces | 553 s | 428 s |
+
+About 7.1 GiB is free there, so by default the 1:30 song stays loaded and the 3:38 one swaps its weights but
+stays in one piece. NAR time grows faster than the song on such a card: ask for `--low-memory` or `--piece 90`
+to get the shorter time.
+
+`--low-memory` does three things:
 
 - **One set of weights at a time.** The NAR stage needs the AR weights (2.1 GiB) only
   for its prefill, so they leave the card before the ODE. The latent is bit-identical.
