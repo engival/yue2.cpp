@@ -857,9 +857,39 @@ r = t[60 * m["frame_rate"]].astype(int)
 print(m["words"][r[0]] if r[0] >= 0 else None, m["notes"][r[5]] if r[5] >= 0 else None)
 ```
 
+`score_map.json` says which word of the lyrics each sung note of the score is for. It is read off the
+score, not the singing: while the score is written, layer 12, head 13 looks at the lyric
+token that comes next. So it is there for any score, YuE2's own, one given as `abc` or one
+ACE Music wrote, and it does not depend on how the song was sung. There is none for a song
+without a score or without words, nor where there is no trace.
+
+- `notes`: `[note, word, line, confidence]` for each note of the Vocal voice, numbered as in
+  `cursor_map.json`. Rests are left out and tied notes count as one, the first. A word held
+  over several notes is on all of them. A word on no note was most likely left out of the score,
+  as often happens to an (echo). Notes with nothing written for them (an "ooh", a refrain sung once
+  more) get a word too, with a low confidence.
+- `sections`: every `[Tag]` line of the lyrics. YuE2's own `% labels` in a score follow the
+  music and often sit elsewhere than the lyrics' tags; this goes by the words. A tag right above
+  another (`[Verse]`, `[Male]`) has the same place.
+
+  | key | |
+  |---|---|
+  | `tag`, `nth` | the tag as written, and which one with that tag it is, from 1 |
+  | `line` | its first line of words, `null` if it has none: such a section cannot be placed |
+  | `note` | the note it begins on, `null` if no note is on its words |
+  | `confidence` | that this note is the section's; below 0.5, do not rely on the place |
+  | `score_line` | the block of `score.abc` that note is in: its `V: Vocal` line, from 1. A `% label` for the section goes above that line |
+  | `bar`, `bars` | the note's bar in the block, from 0, and how many the block has. A note in the last bar is often a pickup: the section's first full bar is then the next block's. In a bar between, a label above the block comes that many bars early |
+  | `label` | the `% label` the score has in force there |
+
+How good it is: of the notes on which a speech aligner clearly heard a word begin, in songs
+that played no part in the tuning, 94 % have the right word and 98 % the right line.
+A confidence of 0.95 and up is right 98 % of the time, below 0.5 about half. To have the
+map before any audio is made, stop after the score: `yue2 ar … --max-semantic 1`.
+
 The trace is made after the song's tokens are finished, by one pass of them through
 the first 15 layers, so it changes nothing in that song and works with guidance,
-`--draft` and `semantic_keep`. It takes 2.1 s for a 5:41 song on an Arc B70;
+`--draft` and `semantic_keep`. It takes about 2 s for a 5:41 song on an Arc B70;
 `--no-cursor-trace` turns it off. (In a batch on some cards, a 7900 XTX for one, a
 song's rounding depends on what its slot held before, so the next song in that slot
 may come out different with the trace off, as it does when the jobs are reordered.)
@@ -946,7 +976,7 @@ tarball — works; the quantize/tokenize formats are stable across versions.)
 optional `cot`, `seed`). The artifacts dir gets `score.abc`, `abc_tokens.npy`,
 `prefix.npy`, `plan.json`, `plan_manifest.json`, `semantic.npy` in the exact
 layout the Python pipeline's `SymbolicPlan.load()` verifies, so the reference
-NAR can resume from them, plus the two cursor files ("Lyric and score cursors"). Q8_0 on the 7900 XTX: ~200 tokens/s in both phases
+NAR can resume from them, plus the cursor files ("Lyric and score cursors"). Q8_0 on the 7900 XTX: ~200 tokens/s in both phases
 (torch ROCm: 42 / 33). The first Vulkan run of the 3B spends ~16 min compiling
 RADV pipelines; later runs start in under a second.
 

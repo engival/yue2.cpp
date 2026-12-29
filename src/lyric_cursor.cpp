@@ -25,9 +25,9 @@ namespace
 {
 
 // The heads, in libllama's layer numbering (0-based). The lyric head locks on to a
-// word ~0.2 s ahead of the voice; the score head reads ~0.25 s ahead of the sound.
-const int HEAD_AT[2][2] = { { 14, 10 }, { 10, 3 } };
-enum { LYRIC = 0, SCORE = 1 };
+// word ~0.2 s ahead of the voice; the score head reads ~0.25 s ahead of the sound. The
+// third is for the score itself: at a note it looks at the lyric token to come next.
+const int HEAD_AT[3][2] = { { 14, 10 }, { 10, 3 }, { 12, 13 } };
 
 // The protocol's ids, as stage_ar.cpp has them.
 const int EOD       = 151643;
@@ -131,6 +131,12 @@ std::string token_bytes(const llama_vocab * vocab, llama_token t)
 }
 
 } // namespace
+
+std::string lyric_tag(const std::string & line)
+{
+	const std::string s = strip(line);
+	return is_tag_line(s) ? s.substr(1, s.size() - 2) : std::string();
+}
 
 LyricWords lyric_words(const std::string & lyrics)
 {
@@ -268,7 +274,7 @@ LyricCursor::LyricCursor(const llama_model * model, const llama_vocab * vocab, b
 	n_head_    = llama_model_n_head(model);
 	n_head_kv_ = llama_model_n_head_kv(model);
 	head_dim_  = llama_model_n_embd(model) / n_head_;
-	for (int w = 0; w < 2; w++)
+	for (int w = 0; w < N_HEADS; w++)
 	{
 		Head & h = heads_[w];
 		h.layer  = HEAD_AT[w][0];
@@ -376,7 +382,7 @@ void LyricCursor::arm_replay(const llama_batch & b)
 	{
 		broken_why_.clear();
 	}
-	arm_heads(b, false, true, 2);
+	arm_heads(b, false, true, N_HEADS);
 }
 
 // split_simple keeps the batch order; split_equal(sequential) takes, pass by
@@ -532,6 +538,14 @@ void LyricCursor::on_q(Head & h, ggml_tensor * t)
 		memcpy(h.q.data() + (size_t) order_[h.q_rows + r] * head_dim_,
 		       tmp_.data() + (r * n_head_ + h.head) * head_dim_, head_dim_ * sizeof(float));
 	}
+	if (&h == &heads_[NEXT_WORD])
+	{
+		// The score may be spread over several chunks, so its queries are kept.
+		std::vector<float> & kept = slots_[(size_t) b_slot_[0]].q;
+		const size_t         at   = (size_t) b_pos_[h.q_rows] * head_dim_;
+		kept.resize(std::max(kept.size(), at + n * head_dim_));
+		memcpy(kept.data() + at, h.q.data() + h.q_rows * head_dim_, n * head_dim_ * sizeof(float));
+	}
 	h.q_rows += n;
 }
 
@@ -544,6 +558,7 @@ void LyricCursor::find_spans(Slot & s, const LyricWords & w)
 	s.spans_ok  = true;
 	s.lyr_a = s.lyr_b = s.abc_a = s.abc_b = 0;
 	s.tok_word.clear();
+	s.word_tok.assign(w.words.size(), -1);
 
 	std::string         text;
 	std::vector<size_t> offs;
@@ -577,12 +592,21 @@ void LyricCursor::find_spans(Slot & s, const LyricWords & w)
 			{
 				word = word < 0 ? w.byte_word[b] : word;
 			}
+			if (word >= 0 && s.word_tok[(size_t) word] < 0)
+			{
+				s.word_tok[(size_t) word] = (int) s.tok_word.size();
+			}
 			s.tok_word.push_back(word);
 		}
 		// A newline or punctuation token counts as the word after it.
 		for (size_t i = s.tok_word.size() - 1; i-- > 0;)
 		{
 			s.tok_word[i] = s.tok_word[i] < 0 ? s.tok_word[i + 1] : s.tok_word[i];
+		}
+		int next = (int) s.tok_word.size() - 1;
+		for (size_t i = s.word_tok.size(); i-- > 0;)
+		{
+			next = s.word_tok[i] = s.word_tok[i] < 0 ? next : s.word_tok[i];
 		}
 	}
 	for (; p < s.tok.size(); p++)
@@ -602,20 +626,18 @@ void LyricCursor::find_spans(Slot & s, const LyricWords & w)
 	s.end = std::max(s.lyr_b, s.abc_b);
 }
 
-// softmax(q.k / sqrt(d)) over positions 0..pos, the head's real row, and what of
-// it falls on [a, b). `weight` is scratch.
-LyricCursor::Focus LyricCursor::attend(const Slot & s, int which, int row, int pos, int a, int b,
-	std::vector<double> & weight) const
+// softmax(q.k / sqrt(d)) over positions 0..pos, the head's real row, into `weight`; it is
+// still to be divided by the sum, which is returned.
+double LyricCursor::weigh(const float * q, const std::vector<float> & keys, int pos, std::vector<double> & weight) const
 {
-	Focus         f;
-	const float * q     = heads_[which].q.data() + (size_t) row * head_dim_;
-	const double  scale = 1.0 / sqrt((double) head_dim_);
-	double        mx    = -1e300;
+	const double scale = 1.0 / sqrt((double) head_dim_);
+	double       mx    = -1e300;
+	double       z     = 0;
 	weight.resize((size_t) pos + 1);
 	for (int j = 0; j <= pos; j++)
 	{
 		// Eight independent sums, so the compiler can vectorize without -ffast-math.
-		const float * k      = s.k[which].data() + (size_t) j * head_dim_;
+		const float * k      = keys.data() + (size_t) j * head_dim_;
 		float         acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 		for (int d = 0; d < head_dim_; d += 8)
 		{
@@ -627,21 +649,30 @@ LyricCursor::Focus LyricCursor::attend(const Slot & s, int which, int row, int p
 		weight[(size_t) j] = ((acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7])) * scale;
 		mx = std::max(mx, weight[(size_t) j]);
 	}
-	double z    = 0;
-	double mass = 0;
-	double peak = 0;
 	for (int j = 0; j <= pos; j++)
 	{
-		const double x = std::exp(weight[(size_t) j] - mx);
-		z += x;
-		if (j >= a && j < b)
+		weight[(size_t) j] = std::exp(weight[(size_t) j] - mx);
+		z += weight[(size_t) j];
+	}
+	return z;
+}
+
+// What of the head's row falls on [a, b). `weight` is scratch.
+LyricCursor::Focus LyricCursor::attend(const Slot & s, int which, int row, int pos, int a, int b,
+	std::vector<double> & weight) const
+{
+	Focus        f;
+	const double z    = weigh(heads_[which].q.data() + (size_t) row * head_dim_, s.k[which], pos, weight);
+	double       mass = 0;
+	double       peak = 0;
+	for (int j = a; j < std::min(b, pos + 1); j++)
+	{
+		const double x = weight[(size_t) j];
+		mass += x;
+		if (f.tok < 0 || x > peak)
 		{
-			mass += x;
-			if (f.tok < 0 || x > peak)
-			{
-				peak  = x;
-				f.tok = j - a;
-			}
+			peak  = x;
+			f.tok = j - a;
 		}
 	}
 	f.mass = (float) (mass / z);
@@ -756,6 +787,31 @@ void LyricCursor::read_trace(int first, const LyricWords & w, std::vector<float>
 	{
 		t.join();
 	}
+}
+
+std::vector<float> LyricCursor::looked(const std::vector<int> & notes, const LyricWords & w) const
+{
+	const size_t        W = w.words.size();
+	const Slot &        s = slots_[(size_t) b_slot_[0]];
+	std::vector<float>  out(notes.size() * W, 0.0f);
+	std::vector<double> weight;
+	for (size_t k = 0; k < notes.size() && s.lyr_b > s.lyr_a; k++)
+	{
+		const auto after = std::upper_bound(score_token_byte_.begin(), score_token_byte_.end(), notes_.begin[(size_t) notes[k]]);
+		const int  pos   = s.abc_a + (int) (after - score_token_byte_.begin()) - 1;
+		const double z   = weigh(s.q.data() + (size_t) pos * head_dim_, s.k[NEXT_WORD], pos, weight);
+		for (size_t i = 0; i < W; i++)
+		{
+			const int next = i + 1 < W ? s.word_tok[i + 1] : (int) s.tok_word.size() - 1;
+			double    sum  = 0;
+			for (int t = s.word_tok[i] + 1; t <= next; t++)
+			{
+				sum += weight[(size_t) (s.lyr_a + t)];
+			}
+			out[k * W + i] = (float) (sum / z);
+		}
+	}
+	return out;
 }
 
 void LyricCursor::report() const

@@ -39,7 +39,8 @@ manual; this file is where things are and the rules that were learned the hard w
   the only file that includes it. CMake `YUE2_ACE` (default ON); OFF builds stubs. Model tests:
   `yue2-ace-writer`, `tests/ace_turns.py` (`src/STATUS_ACE.md`).
 - `src/lyric_cursor.*` — which lyric word and score note each frame is on (attention heads L14.H10 and
-  L10.H3): `cursor_trace.npy` for every song, `--live-cursor` on screen. `src/STATUS_CURSOR.md`.
+  L10.H3): `cursor_trace.npy` for every song, `--live-cursor` on screen. `src/score_map.*` — the word of
+  every score note and where each lyric section begins (L12.H13): `score_map.json`. `src/STATUS_CURSOR.md`.
 - `tests/golden/` — golden inputs/outputs (`*.npy` gitignored, `*_meta.json`
   committed with SHA-256s). `tests/out/` — scratch, gitignored.
 

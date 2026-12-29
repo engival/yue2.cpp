@@ -12,6 +12,7 @@
 #include "draft_accept.hpp"
 #include "draft_eagle3.hpp"
 #include "lyric_cursor.hpp"
+#include "score_map.hpp"
 
 #include "common/device.hpp"
 #include "common/fileio.hpp"
@@ -3046,6 +3047,7 @@ static void write_artifacts(const Artifacts & a)
 	// An earlier render's trace does not describe this one, which may get none.
 	std::filesystem::remove(dir + "cursor_trace.npy", ec);
 	std::filesystem::remove(dir + "cursor_map.json", ec);
+	std::filesystem::remove(dir + "score_map.json", ec);
 	// Nor do its writers: result.json takes them from this file.
 	std::filesystem::remove(dir + "writers.json", ec);
 	std::filesystem::remove(dir + "ace_plan.yaml", ec);
@@ -5227,6 +5229,60 @@ static std::string cursor_write(const std::string & dir, const std::vector<float
 	m["notes"]      = notes;
 	m["score_token_byte"] = c.score_token_byte();
 	return write_file(dir + "/cursor_map.json", dump_py(m));
+}
+
+// score_map.json: the word of every sung note, and where in the score each section of the
+// lyrics begins (score_map.hpp). Notes, words and lines are numbered as in cursor_map.json.
+// Returns an error, empty when written or when there is nothing to map.
+static std::string score_map_write(const std::string & dir, const std::string & tag, const LyricWords & w, const LyricCursor & c)
+{
+	const SungNotes sung = sung_notes(c.score(), c.notes());
+	if (sung.note.empty() || w.words.empty())
+	{
+		return "";
+	}
+	const ScoreWords          words    = score_words(c.looked(sung.note, w), sung, w);
+	std::vector<LyricSection> sections = lyric_sections(w);
+	place_sections(sections, words, sung, c.score(), c.notes(), w);
+
+	const auto thousandths = [](float x)
+	{
+		return std::round((double) x * 1000) / 1000;
+	};
+	json notes  = json::array();
+	json places = json::array();
+	int  placed = 0;
+	int  unsure = 0;
+	for (size_t k = 0; k < sung.note.size(); k++)
+	{
+		notes.push_back(json::array({ sung.note[k], words.word[k], w.word_line[(size_t) words.word[k]], thousandths(words.confidence[k]) }));
+	}
+	for (const LyricSection & s : sections)
+	{
+		json e = json::object();
+		e["tag"]  = s.tag;
+		e["nth"]  = s.nth;
+		e["line"] = s.line < 0 ? json(nullptr) : json(s.line);
+		e["note"] = s.sung < 0 ? json(nullptr) : json(sung.note[(size_t) s.sung]);
+		if (s.sung >= 0)
+		{
+			placed++;
+			unsure += s.confidence < 0.5f;
+			e["confidence"] = thousandths(s.confidence);
+			e["score_line"] = s.score_line;
+			e["bar"]        = s.bar;
+			e["bars"]       = s.bars;
+			e["label"]      = s.label;
+		}
+		places.push_back(e);
+	}
+	json m = json::object();
+	m["columns"]  = json::array({ "note", "word", "line", "confidence" });
+	m["notes"]    = notes;
+	m["sections"] = places;
+	printf("%sscore map: words for %zu sung notes; %d of %zu lyric sections found in the score%s\n", tag.c_str(),
+	       sung.note.size(), placed, sections.size(), unsure == 0 ? "" : strf(", %d of them doubtful", unsure).c_str());
+	return write_file(dir + "/score_map.json", dump_py(m));
 }
 
 // The shared decode loop: one llama_decode per step carrying one token for each
@@ -8275,7 +8331,7 @@ std::string Runner::cursor_replay(Seq & q, std::vector<float> & rows)
 	return why;
 }
 
-// The finished song's cursor_trace.npy and cursor_map.json: its prefix and codes
+// The finished song's cursor_trace.npy, cursor_map.json and score_map.json: its prefix and codes
 // (what prefix.npy and semantic.npy hold) go through the model once more, in the
 // slot they were written in, as far as the cursor heads' layers. Kept frames are
 // in it, and nothing the song was sampled from is touched. The slot is left with
@@ -8300,6 +8356,11 @@ void Runner::cursor_trace(Seq & q)
 	{
 		fprintf(stderr, "%swarning: no cursor trace: %s\n", js.tag.c_str(), why.c_str());
 		return;
+	}
+	why = score_map_write(dir, js.tag, js.words, *cursor);
+	if (!why.empty())
+	{
+		fprintf(stderr, "%swarning: no score map: %s\n", js.tag.c_str(), why.c_str());
 	}
 	printf("%scursor:   word and note of %zu frames in %.2f s\n", js.tag.c_str(), q.history.size(),
 	       now_seconds() - t0);

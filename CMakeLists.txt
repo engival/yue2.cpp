@@ -67,7 +67,7 @@ option(YUE2_EAGLE3 "EAGLE-3 speculative decoding (--draft); uses llama.cpp's exp
 message(STATUS "yue2: EAGLE-3 speculative decoding (--draft) ${YUE2_EAGLE3}")
 function(yue2_add_draft target)
 	# The live lyric cursor (--live-cursor) goes wherever src/stage_ar.cpp does.
-	target_sources(${target} PRIVATE src/lyric_cursor.cpp)
+	target_sources(${target} PRIVATE src/lyric_cursor.cpp src/score_map.cpp)
 	if(YUE2_EAGLE3)
 		target_sources(${target} PRIVATE src/draft_eagle3.cpp)
 		target_include_directories(${target} SYSTEM PRIVATE llama.cpp/src)
@@ -178,8 +178,9 @@ if(YUE2_BUILD_TESTS)
 	target_compile_options(yue2-guidance PRIVATE ${YUE2_WARN_FLAGS})
 	yue2_add_draft(yue2-guidance)
 
-	# The cursors' word and note counting (src/lyric_cursor.hpp) - no model.
-	add_executable(yue2-cursor-words tests/cursor_words.cpp src/lyric_cursor.cpp)
+	# The cursors' word and note counting (src/lyric_cursor.hpp) and the way from attention
+	# to a word per note (src/score_map.hpp) - no model.
+	add_executable(yue2-cursor-words tests/cursor_words.cpp src/lyric_cursor.cpp src/score_map.cpp)
 	target_include_directories(yue2-cursor-words PRIVATE src)
 	target_link_libraries(yue2-cursor-words PRIVATE llama ggml)
 	target_compile_options(yue2-cursor-words PRIVATE ${YUE2_WARN_FLAGS})
