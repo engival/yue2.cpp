@@ -35,7 +35,7 @@ manual; this file is where things are and the rules that were learned the hard w
   `src/llama-ext.h`: only `src/draft_eagle3.cpp` may include it; OFF builds the
   stubs in `draft_eagle3.hpp`. Keep `stage_ar.cpp` / `stage_song.cpp` `#ifdef`-free.
 - `SPEC_ACE.md` — ACE Music's language model as a second writer: `yue2 ace-score`, and turns at one
-  score (`writers`, `Runner::ace_turn`). `src/ace/` is vendored, unmodified: change `src/ace_writer.cpp`,
+  score and at the codes (`writers`, `Runner::ace_turn`, `Runner::ace_play_turn`). `src/ace/` is vendored, unmodified: change `src/ace_writer.cpp`,
   the only file that includes it. CMake `YUE2_ACE` (default ON); OFF builds stubs. Model tests:
   `yue2-ace-writer`, `tests/ace_turns.py` (`src/STATUS_ACE.md`).
 - `src/lyric_cursor.*` — which lyric word and score note each frame is on (attention heads L14.H10 and

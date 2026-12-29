@@ -1,4 +1,4 @@
-// ACE Music V1 Flash's language model as a writer of scores beside YuE2's
+// ACE Music V1 Flash's language model as a writer of scores and codes beside YuE2's
 // (SPEC_ACE.md). The model is acemusic.cpp's, vendored in src/ace/ and seen by
 // src/ace_writer.cpp alone: nothing of it, nor of ggml, shows here.
 //
@@ -7,12 +7,13 @@
 //
 // The model's recurrent state cannot be rewound, so a writer only ever appends.
 // Going back is ace_restore, to the one state ace_save copied. What was written
-// and not read by the model yet waits in a queue that the next ace_write feeds.
+// and not read by the model yet waits in a queue that the next ace_write or ace_play feeds.
 #pragma once
 
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 // The score's sampling recipe; its repetition penalty is the release's.
 struct AceSampling
@@ -55,6 +56,9 @@ struct AceStats
 	int    score_prefix  = 0;   // tokens prefilled before the score
 	int    score_tokens  = 0;
 	double score_seconds = 0;   // prefill included
+	int    music_prefix  = 0;   // tokens prefilled before the codes
+	int    music_tokens  = 0;   // codes it drew
+	double music_seconds = 0;   // prefills included
 };
 
 // What ace_finish leaves.
@@ -88,13 +92,14 @@ std::string ace_plan_departs(const AceJob & job);
 std::string ace_model_error(const std::string & model);
 
 // Whether the device has the free memory for a model, before anything is loaded:
-// "" or the error, with both numbers. `other` = bytes something else is about to take.
-std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, uint64_t other);
+// "" or the error, with both numbers. `turns` = beside YuE2, whose lines and codes it reads,
+// which takes more. `other` = bytes something else is about to take.
+std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, bool turns, uint64_t other);
 
 // Loads the model. nullptr with `err` set when the file is not one, or when the
-// device is not to be had or has too little memory. `quiet`: no progress on stderr
-// from then on.
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool quiet, std::string & err);
+// device is not to be had or has too little memory. `turns` as in
+// ace_memory_error, and no progress on stderr from then on.
+AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool turns, std::string & err);
 void ace_close(AceWriter * w);
 
 // Everything below returns "" or the error, and an error for a call that has no
@@ -130,6 +135,19 @@ std::string ace_restore(AceWriter & w);
 // After ACE_CLOSED or ACE_BUDGET.
 std::string ace_finish(AceWriter & w, AceScore & out);
 
+// The music stage: the semantic codes, 25 a second, which are YuE2's too. ace_perform ends
+// the score stage: ACE reads `score`, the whole song's whoever wrote it, behind its plan, which
+// takes on the score's tempo, key and metre as in AceScore::followed. A second call starts
+// the codes over. `limit` = the most codes that will be asked for; `room` = how many there
+// can be, `limit` or what the model has; 0 = the score leaves none, and there is nothing to play.
+std::string ace_perform(AceWriter & w, const std::string & score, int limit, int & room);
+
+// Goes on behind `codes`, all of the song so far whoever drew them, until there are
+// `until` or ACE ends the song, which it cannot unless `may_end`. A code's place in the
+// song is its place in the seed's stream. With `until` no more than codes.size() it only
+// reads them.
+std::string ace_play(AceWriter & w, std::vector<int32_t> & codes, int until, bool may_end, bool & ended);
+
 // At any point of a song: the score so far without its closing tag, all writers'
 // lines, and the plan ACE read.
 std::string ace_text(const AceWriter & w);
@@ -144,7 +162,7 @@ constexpr bool ace_built = false;
 inline std::string ace_check(const AceJob &) { return "built without ACE Music support (-DYUE2_ACE=ON)"; }
 inline std::string ace_plan_departs(const AceJob &) { return ""; }
 inline std::string ace_model_error(const std::string &) { return ace_check(AceJob()); }
-inline std::string ace_memory_error(const std::string &, const std::string &, int, uint64_t) { return ace_check(AceJob()); }
+inline std::string ace_memory_error(const std::string &, const std::string &, int, bool, uint64_t) { return ace_check(AceJob()); }
 inline AceWriter * ace_open(const std::string &, const std::string &, int, bool, std::string & err)
 {
 	err = ace_check(AceJob());
@@ -162,6 +180,8 @@ inline std::string ace_retake(AceWriter &, const std::string &) { return ace_che
 inline std::string ace_save(AceWriter &) { return ace_check(AceJob()); }
 inline std::string ace_restore(AceWriter &) { return ace_check(AceJob()); }
 inline std::string ace_finish(AceWriter &, AceScore &) { return ace_check(AceJob()); }
+inline std::string ace_perform(AceWriter &, const std::string &, int, int &) { return ace_check(AceJob()); }
+inline std::string ace_play(AceWriter &, std::vector<int32_t> &, int, bool, bool &) { return ace_check(AceJob()); }
 inline std::string ace_text(const AceWriter &) { return ""; }
 inline std::string ace_plan_read(const AceWriter &) { return ""; }
 inline AceStats ace_stats(const AceWriter &) { return AceStats(); }

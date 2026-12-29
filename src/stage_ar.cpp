@@ -150,6 +150,16 @@ static const int    SECTIONS_LEAD     = 35;
 static const int    SECTIONS_MAX_LEAD = 250;
 static const int    SECTIONS_MAX_NTH  = 999;
 
+// SPEC_ACE §4: how long before a section is heard to begin its codes change hands (a word
+// can begin some frames before the section's first note), how far behind the score's clock it is
+// looked for first, and in what steps up to where after that.
+static const int    CODES_LEAD       = 12;
+static const int    CODES_LOOK       = 25;
+static const int    CODES_LOOK_STEP  = 250;
+static const int    CODES_LOOK_LIMIT = 750;
+// How far from where its section is heard an entry's own "frame" goes without a word.
+static const int    CODES_FAR        = 50;
+
 // SPEC_SECTIONS.md: one "sections" entry — the tags a named score label and
 // everything after it is written under. The `against` curves are exactly a
 // guidance entry's, so an entry compiles into one (sections_plan); the fields
@@ -283,17 +293,23 @@ static bool curve_needed_from(const std::vector<Keyframe> & kf, int off)
 }
 
 // One entry of the "writers" block (SPEC_ACE §2): from this section on, whose turn
-// it is to write the score. The second block is filled in as the score is read.
+// it is to write the score, and the codes. The second block is filled in as the score is read.
 struct WriterEntry
 {
 	std::string section;          // "" = from the start of the score, header included; "*" = the
 	                              // section after the entry before, whatever it is
 	int         nth   = 1;
-	bool        ace   = false;    // else YuE2
+	bool        ace   = false;    // the score; else YuE2
+	bool        codes = false;    // the semantic codes likewise
+	int         frame = -1;       // where the codes change hands, -1 = where the section is heard to
+	int         lead  = CODES_LEAD;      // begin, and this many frames before
 
-	bool        found = false;
-	int         line  = 0;        // 1-based line of the score the label is on
-	std::string note  = "";       // why it could have none, or had none though its section came
+	bool        found   = false;
+	int         line    = 0;      // 1-based line of the score the label is on
+	std::string note    = "";     // why it could have none, or had none though its section came
+	std::string label   = "";     // the section that came, and which of that name
+	int         label_n = 0;
+	double      seconds = 0;      // where its first bar starts by the score's clock
 };
 
 struct Request
@@ -1768,8 +1784,11 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 		if (at < t.entries.size())
 		{
 			WriterEntry & e = t.entries[at];
-			e.found = true;
-			e.line  = t.clock.line;
+			e.found   = true;
+			e.line    = t.clock.line;
+			e.label   = name;
+			e.label_n = t.clock.seen[name];
+			e.seconds = t.clock.seconds;
 			for (; t.next < at; t.next++)
 			{
 				if (t.entries[t.next].section == "*")
@@ -1833,6 +1852,176 @@ static std::string whole_bars(const std::string & before, std::string part)
 		part = drop_line(part);
 	}
 	return part;
+}
+
+// Whose turn it is at the semantic codes (SPEC_ACE §4), from a frame on. Table-tested
+// in tests/guidance.cpp.
+struct CodeTurn
+{
+	bool        ace;
+	int         first;            // its first frame, and
+	int         last   = -1;      // its last, once the song is written
+	int         entry  = -1;      // the entry that asked for it, -1 = none: the start, or no room for ACE
+	std::string section = "";     // that one's section, "" = none
+	int         nth    = 0;
+	int         line   = 0;       // the label's line, 0 = the score has none
+	int         clock  = -1;      // where the score's clock has the section's first bar
+	int         cursor = -1;      // where the cursor's trace of the song has the section begin
+	int         heard  = -1;      // the same as measured on the way, which `first` is from
+	int         look   = -1;      // the writer before plays up to here, then `first` is measured; -1 = `first` stands
+	int         ending = -1;      // YuE2's turn: the first frame at which it drew the song's end and went on
+	const char * by    = "clock"; // what `first` is from: "frame", "cursor", "clock"
+
+	int stop() const { return look < 0 ? first : look; }
+};
+
+// Adds to what an entry has to say for itself.
+static void writer_note(WriterEntry & e, const std::string & note)
+{
+	e.note += (e.note.empty() ? "" : "; ") + note;
+}
+
+// The turns of a score that is written, in order, the writers alternating, by the score's
+// clock: players run ahead of it, so Runner::place_turn measures. An entry that names its
+// frame needs no section in the score. One that would begin no later than the entry ahead of
+// it leaves that one no frames.
+static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries)
+{
+	std::vector<CodeTurn> all = { { false, 0 } };
+	for (size_t i = 0; i < entries.size(); i++)
+	{
+		const WriterEntry & e = entries[i];
+		if (e.section.empty())
+		{
+			all[0].ace   = e.codes;
+			all[0].entry = (int) i;
+			continue;
+		}
+		if (!e.found && e.frame < 0)
+		{
+			continue;
+		}
+		CodeTurn t;
+		t.ace     = e.codes;
+		t.entry   = (int) i;
+		t.section = e.found ? e.label : e.section;
+		t.nth     = e.found ? e.label_n : e.nth;
+		t.line    = e.line;
+		t.clock   = e.found ? (int) llround(e.seconds * SEMANTIC_FPS) : -1;
+		t.first   = e.frame >= 0 ? e.frame : std::max(t.clock - SECTIONS_LEAD, 0);
+		t.by      = e.frame >= 0 ? "frame" : "clock";
+		while (!all.empty() && all.back().first >= t.first)
+		{
+			if (all.back().first > 0)
+			{
+				writer_note(entries[(size_t) all.back().entry],
+				            strf("no codes of its own: entry %zu takes them from frame %d", i + 1, t.first));
+			}
+			all.pop_back();
+		}
+		all.push_back(t);
+	}
+	std::vector<CodeTurn> out;
+	for (const CodeTurn & t : all)
+	{
+		if (out.empty() || out.back().ace != t.ace)
+		{
+			out.push_back(t);
+		}
+	}
+	return out;
+}
+
+// ACE has no room for codes from `frame` on, in its turn `at` or before it has begun:
+// YuE2 has the rest of the song.
+static void code_turns_yield(std::vector<CodeTurn> & turns, std::vector<WriterEntry> & entries, size_t at, int frame)
+{
+	for (size_t i = at; i < turns.size(); i++)
+	{
+		if (turns[i].ace && turns[i].entry >= 0)
+		{
+			writer_note(entries[(size_t) turns[i].entry], strf("ACE had no room for codes from frame %d on", frame));
+		}
+	}
+	turns.erase(turns.begin() + (long) (turns[at].first < frame ? at + 1 : at), turns.end());
+	if (turns.empty() || turns.back().ace)
+	{
+		turns.push_back({ false, frame });
+	}
+}
+
+// The turn after `at` was placed at `frame`, where the one behind it already begins: it has no
+// codes, and as that one has the other writer, `at` goes on.
+static bool code_turns_skip(std::vector<CodeTurn> & turns, std::vector<WriterEntry> & entries, size_t at, int frame)
+{
+	if (at + 2 >= turns.size() || turns[at + 2].stop() > frame)
+	{
+		return false;
+	}
+	writer_note(entries[(size_t) turns[at + 1].entry],
+	            strf("no codes of its own: entry %d takes them from frame %d", turns[at + 2].entry + 1, turns[at + 2].stop()));
+	turns.erase(turns.begin() + (long) at + 1, turns.begin() + (long) at + 3);
+	return true;
+}
+
+// The song has ended after `frames`, in its turn `at`: every turn gets its last one, and an
+// entry that was not reached a note.
+static void code_turns_close(std::vector<CodeTurn> & turns, std::vector<WriterEntry> & entries, size_t at, int frames)
+{
+	while (turns.size() > at + 1 || (turns.size() > 1 && turns.back().first >= frames))
+	{
+		if (turns.back().entry >= 0)      // else code_turns_yield's, whose entry has its note
+		{
+			writer_note(entries[(size_t) turns.back().entry],
+			            turns.back().first >= frames
+			            ? strf("no codes of its own: frame %d is behind the song's end at %d", turns.back().first, frames)
+			            : strf("no codes of its own: the song ended at %d, before the section was looked for", frames));
+		}
+		turns.pop_back();
+	}
+	for (size_t i = 0; i < turns.size(); i++)
+	{
+		turns[i].last = (i + 1 < turns.size() ? turns[i + 1].first : frames) - 1;
+	}
+}
+
+// The frame a section begins at, by the score cursor's trace (`rows`, CURSOR_COLUMNS each):
+// the first whose note is one of the section's, and so are most of the second from there on.
+// `line` = the section label's, 1-based; -1 = the section has no notes or was not played.
+static int section_frame(const std::vector<float> & rows, const std::string & score, const ScoreNotes & notes, int line)
+{
+	size_t from = 0;
+	for (int i = 0; i < line && from != std::string::npos; i++)
+	{
+		from = score.find('\n', from);
+		from = from == std::string::npos ? from : from + 1;
+	}
+	if (line < 1 || from == std::string::npos)
+	{
+		return -1;
+	}
+	const size_t next  = score.compare(from, 2, "% ") == 0 ? from : score.find("\n% ", from);
+	const auto   note  = [&](size_t at)
+	{
+		return (int) (std::lower_bound(notes.begin.begin(), notes.begin.end(), (int) at) - notes.begin.begin());
+	};
+	const int    first = note(from);
+	const int    end   = next == std::string::npos ? (int) notes.begin.size() : note(next);
+	const int    n     = (int) (rows.size() / CURSOR_COLUMNS);
+	const int    span  = (int) SEMANTIC_FPS;
+	const auto   in    = [&](int f)
+	{
+		const float at = rows[(size_t) f * CURSOR_COLUMNS + CT_NOTE];
+		return at >= first && at < end;
+	};
+	int          held  = 0;       // frames of [f, f + span) in the section
+	int          found = -1;
+	for (int f = n - 1; f >= 0; f--)
+	{
+		held += (int) in(f) - (f + span < n ? (int) in(f + span) : 0);
+		found = in(f) && held * 2 > span ? f : found;
+	}
+	return found;
 }
 
 // The semantic step each found entry swaps at: `lead_frames` before the bar line
@@ -2671,16 +2860,23 @@ static json json_sections(const std::vector<SectionEntry> & es)
 	return out;
 }
 
-// writers.json (SPEC_ACE §3): the entries as they were met, and who wrote which
-// lines of score.abc. `ace` is what its part took, null when it had none.
-static json json_writers(const WriterTurns & t, const json & ace)
+// writers.json (SPEC_ACE §3, §4): the entries as they were met, who wrote which lines of
+// score.abc and, when ACE was asked for codes, which frames. `ace` is what its part took,
+// null when it had none.
+static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & codes, const json & ace)
 {
+	const auto at = [](int frame) { return frame < 0 ? json(nullptr) : json(frame); };
 	json entries = json::array();
 	for (const WriterEntry & e : t.entries)
 	{
 		entries.push_back({ { "section", e.section.empty() ? json(nullptr) : json(e.section) }, { "nth", e.nth },
 		                    { "score", e.ace ? "ace" : "yue2" }, { "reached", e.found },
 		                    { "line", e.found ? json(e.line) : json(nullptr) } });
+		if (!codes.empty())
+		{
+			entries.back()["semantic"] = e.codes ? "ace" : "yue2";
+			entries.back()["frame"]    = at(e.frame);
+		}
 		if (!e.note.empty())
 		{
 			entries.back()["note"] = e.note;
@@ -2694,7 +2890,27 @@ static json json_writers(const WriterTurns & t, const json & ace)
 		                  { "nth", w.section.empty() ? json(nullptr) : json(w.nth) },
 		                  { "first_line", w.first }, { "last_line", w.last } });
 	}
-	return { { "entries", entries }, { "turns", turns }, { "ace", ace } };
+	json out = { { "entries", entries }, { "turns", turns } };
+	if (!codes.empty())
+	{
+		json spans = json::array();
+		for (const CodeTurn & c : codes)
+		{
+			spans.push_back({ { "writer", c.ace ? "ace" : "yue2" },
+			                  { "section", c.section.empty() ? json(nullptr) : json(c.section) },
+			                  { "nth", c.section.empty() ? json(nullptr) : json(c.nth) },
+			                  { "first_frame", c.first }, { "last_frame", c.last },
+			                  { "clock_frame", at(c.clock) }, { "heard_frame", at(c.heard) }, { "cursor_frame", at(c.cursor) },
+			                  { "placed_by", c.entry < 0 || c.section.empty() ? json(nullptr) : json(c.by) } });
+			if (c.ending >= 0)
+			{
+				spans.back()["wanted_end_frame"] = c.ending;
+			}
+		}
+		out["codes"] = spans;
+	}
+	out["ace"] = ace;
+	return out;
 }
 
 // The handover as it was played (SPEC_HANDOVER §6): where each entry cut, which
@@ -3654,16 +3870,23 @@ static std::string parse_writers(const json & v, std::vector<WriterEntry> & out)
 				{
 					return strf("entry %zu: \"%s\" must be \"yue2\" or \"ace\"", i + 1, key.c_str());
 				}
-				if (key == "semantic" && value == "ace")
+				(key == "score" ? e.ace : e.codes) = value == "ace";
+			} else if (key == "frame") {
+				if (!value.is_number_integer() || value.get<long long>() < 1 || value.get<long long>() > CONTEXT)
 				{
-					return strf("entry %zu: \"semantic\": \"ace\" is not built yet (SPEC_ACE.md)", i + 1);
+					return strf("entry %zu: \"frame\" must be an integer in [1, %d], 25 to the second", i + 1, CONTEXT);
 				}
-				if (key == "score")
+				e.frame = value.get<int>();
+			} else if (key == "lead_frames") {
+				if (!value.is_number_integer() || value.get<long long>() < 0 ||
+				    value.get<long long>() > SECTIONS_MAX_LEAD)
 				{
-					e.ace = value == "ace";
+					return strf("entry %zu: \"lead_frames\" must be an integer in [0, %d]", i + 1, SECTIONS_MAX_LEAD);
 				}
+				e.lead = value.get<int>();
 			} else {
-				return strf("entry %zu: unknown key \"%s\" (section, nth, score, semantic)", i + 1, key.c_str());
+				return strf("entry %zu: unknown key \"%s\" (section, nth, score, semantic, frame, lead_frames)",
+				            i + 1, key.c_str());
 			}
 		}
 		if (!v[i].contains("score") && !v[i].contains("semantic"))
@@ -3679,15 +3902,39 @@ static std::string parse_writers(const json & v, std::vector<WriterEntry> & out)
 		{
 			return strf("entry %zu: \"*\" is the section after the entry before, and has no \"nth\"", i + 1);
 		}
+		if (v[i].contains("frame") || v[i].contains("lead_frames"))
+		{
+			if (e.section.empty() || !v[i].contains("semantic"))
+			{
+				return strf("entry %zu: \"frame\" and \"lead_frames\" say where the codes change hands: they need "
+				            "a \"section\" and a \"semantic\"", i + 1);
+			}
+			if (v[i].contains("frame") && v[i].contains("lead_frames"))
+			{
+				return strf("entry %zu: \"frame\" is the frame itself, \"lead_frames\" is counted back from the "
+				            "section's beginning: one of them", i + 1);
+			}
+			for (size_t k = 0; k < out.size(); k++)
+			{
+				if (e.frame >= 0 && out[k].frame >= e.frame)
+				{
+					return strf("entry %zu: frame %d is not behind entry %zu's %d", i + 1, e.frame, k + 1, out[k].frame);
+				}
+			}
+		}
 		out.push_back(e);
 	}
 	return "";
 }
 
-// Whether ACE has a turn to hope for.
+// Whether ACE has a turn to hope for: at the codes, and at anything.
+static bool codes_want_ace(const Request & r)
+{
+	return std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.codes; });
+}
 static bool writers_want_ace(const Request & r)
 {
-	return std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.ace; });
+	return codes_want_ace(r) || std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.ace; });
 }
 
 // What ACE is asked to write for a request that parsed: the request's own fields,
@@ -4080,6 +4327,11 @@ static std::string validate_request(const Request & r)
 			{
 				return strf("\"writers\" is not supported with %s", no.second);
 			}
+		}
+		if (codes_want_ace(r) && (r.has_guidance || cfg_scalar(r) != 1.0 || r.has_keep))
+		{
+			return strf("\"semantic\": \"ace\" in \"writers\" is not supported with %s", r.has_guidance ? "\"guidance\""
+			            : r.has_keep ? "\"semantic_keep\"" : "a \"cfg_scale\" other than 1");
 		}
 		for (size_t i = 0; i < r.writers.size(); i++)
 		{
@@ -4823,6 +5075,11 @@ struct JobState
 	int                      ace_tokens  = 0;     // of the score, those of ACE's lines
 	double                   ace_seconds = 0;     // and what its turns took, loading included
 	bool                     ace_over    = false; // it cannot go on: no room, or lines of its were cut
+	// SPEC_ACE §4, empty unless ACE is asked for codes.
+	std::vector<CodeTurn>    codes;
+	size_t                   code_turn   = 0;     // of them, the one in progress
+	int                      ace_frames  = 0;
+	double                   ace_play_seconds = 0;   // of ACE's turns at the codes, loading included
 
 	// SPEC_HANDOVER §5: a leg's codes are handed back in memory and spliced into
 	// the song, so it writes no artifacts directory of its own.
@@ -5011,8 +5268,8 @@ struct Runner
 	bool      stop_runaway      = false;   // --stop-runaway
 	bool      continue_on_error = false;
 
-	// SPEC_ACE §3: null but from ACE's first turn to the end of the score. "writers"
-	// needs parallel 1, so it is the one sequence's.
+	// SPEC_ACE §3, §4: null but from ACE's first turn to its last. "writers" needs
+	// parallel 1, so it is the one sequence's.
 	AceWriter * ace = nullptr;
 	std::string ace_model;
 	std::string ace_device;
@@ -5047,8 +5304,9 @@ struct Runner
 	                        const char * what);
 	void        feed(Seq & q, const std::vector<llama_token> & tokens, size_t expect_pos,
 	                 const char * what);
-	llama_token sample(Seq & q, const float * logits);
+	llama_token sample(Seq & q, const float * logits, bool end_barred = false);
 	void        apply(Seq & q, llama_token token);
+	void        semantic_done(Seq & q, bool closed);
 	void        draw(Seq & q);
 	bool        runaway(Seq & q, llama_token token);
 	void        score_done(Seq & q, bool closed, const std::vector<llama_token> & unfed);
@@ -5058,6 +5316,15 @@ struct Runner
 	std::string ace_write_turn(Seq & q);
 	void        ace_free(JobState & js);
 	void        ace_done(JobState & js);
+	std::string ace_begin(JobState & js, const std::string & opening);
+	// SPEC_ACE §4: ACE's turn at the codes, its room for them known after the first.
+	void        code_turn_due(Seq & q);
+	bool        place_turn(Seq & q, CodeTurn & next);
+	std::vector<llama_token> song_tokens(const Seq & q, size_t codes) const;
+	void        ace_codes(Seq & q, const std::vector<llama_token> & unfed);
+	void        play_on(Seq & q, size_t begun, const std::vector<llama_token> & unfed);
+	std::string ace_play_turn(Seq & q, const std::vector<llama_token> & unfed);
+	int         ace_frame_room = -1;
 
 	// Guidance (SPEC_GUIDANCE §4.2, §4.3). Everything below returns at once for
 	// a job with no plan.
@@ -5126,11 +5393,12 @@ struct Runner
 	CursorView *  view   = nullptr;
 	void          cursor_show(Seq & q);
 	void          cursor_trace(Seq & q);
+	std::string   cursor_replay(Seq & q, std::vector<float> & rows);
 
 	void        run();
 };
 
-llama_token Runner::sample(Seq & q, const float * logits)
+llama_token Runner::sample(Seq & q, const float * logits, bool end_barred)
 {
 	if (logits == nullptr)
 	{
@@ -5159,11 +5427,11 @@ llama_token Runner::sample(Seq & q, const float * logits)
 	{
 		rng_ref = q.rng;
 		ref     = sample_step_ref(logits, n_vocab, s, q.history, q.step, abc, legacy_off,
-		                          rng_ref, q.in_hole);
+		                          rng_ref, q.in_hole || end_barred);
 	}
 
 	const llama_token token = sample_step(logits, n_vocab, s, q.history, q.step,
-	                                      abc, legacy_off, q.rng, &q.scratch, q.in_hole);
+	                                      abc, legacy_off, q.rng, &q.scratch, q.in_hole || end_barred);
 	if (verify)
 	{
 		if (token != ref)
@@ -5178,6 +5446,15 @@ llama_token Runner::sample(Seq & q, const float * logits)
 			    "different number of times", q.slot, abc ? "abc" : "semantic", q.step);
 		}
 		verified++;
+	}
+
+	// The song does not end while another writer's codes are still to come (SPEC_ACE §4). Drawn
+	// again rather than masked: up to here YuE2's codes are those of a request without writers.
+	if (token == MUSIC_END && !end_barred && js.code_turn + 1 < js.codes.size())
+	{
+		int & ending = js.codes[js.code_turn].ending;
+		ending = ending < 0 ? q.step : ending;
+		return sample(q, logits, true);
 	}
 
 	sampled++;
@@ -5910,7 +6187,6 @@ void Runner::apply(Seq & q, llama_token token)
 	JobState &       js  = (*states)[q.job];
 	const bool       abc = q.phase == PHASE_ABC;
 	const Sampling & s   = abc ? s_abc : s_sem;
-	GenStats &       st  = js.st_sem;
 
 	const bool eos = token == (abc ? ABC_END : MUSIC_END);
 	if (abc && !eos && q.header.state == HEADER_OPEN &&
@@ -5938,6 +6214,10 @@ void Runner::apply(Seq & q, llama_token token)
 			{
 				ace_turn(q);
 			}
+			if (!abc && js.code_turn + 1 < js.codes.size() && js.codes[js.code_turn + 1].stop() <= q.step)
+			{
+				code_turn_due(q);
+			}
 			return;
 		}
 	}
@@ -5947,12 +6227,18 @@ void Runner::apply(Seq & q, llama_token token)
 		score_done(q, eos, eos ? std::vector<llama_token>() : std::vector<llama_token>(1, token));
 		return;
 	}
+	semantic_done(q, eos);
+}
 
+// The codes are written. `closed` says that a model ended the song, not the token limit.
+void Runner::semantic_done(Seq & q, bool closed)
+{
+	GenStats & st = (*states)[q.job].st_sem;
 	st.seconds        = now_seconds() - q.t_phase0;
 	st.content_tokens = (int) q.history.size();
-	st.output_tokens  = st.content_tokens + (eos ? 1 : 0);
+	st.output_tokens  = st.content_tokens + (closed ? 1 : 0);
 	st.output_tps     = st.seconds > 0 ? st.output_tokens / st.seconds : 0;
-	st.truncated      = !eos;
+	st.truncated      = !closed;
 	finish_job(q);
 }
 
@@ -6004,6 +6290,24 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 
 	if (js.req.has_writers)
 	{
+		if (codes_want_ace(js.req) && js.runaway.trigger.empty())
+		{
+			js.codes = code_turns(js.writers.entries);
+			for (size_t i = 1; i < js.codes.size(); i++)
+			{
+				// The cuts of a guided song's branches are at the frames they are at.
+				const bool by_clock = js.codes[i].clock >= 0 && std::string(js.codes[i].by) == "clock";
+				const bool measured = by_clock && cursor != nullptr && !is_guided(js.req);
+				js.codes[i].look = measured ? js.codes[i].clock + CODES_LOOK : -1;
+				if (by_clock && !measured)
+				{
+					status_clear();
+					fprintf(stderr, "%swarning: \"writers\": the codes change hands at %% %s %d by the score's clock, which "
+					        "players run ahead of: %s. \"frame\" sets the place\n", js.tag.c_str(), js.codes[i].section.c_str(),
+					        js.codes[i].nth, cursor == nullptr ? "there is no cursor trace" : "the song is guided");
+				}
+			}
+		}
 		ace_done(js);
 	}
 
@@ -6066,6 +6370,11 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 	// cfg_score branch takes the same bridge, or is dropped (SPEC_NEGATIVE §8.2).
 	score_close(q, bridge);
 	guidance_enter(q);
+	if (!js.codes.empty() && js.codes[0].ace)
+	{
+		ace_codes(q, bridge);
+		return;
+	}
 	feed(q, bridge, js.prefix_sem.size(), "semantic");
 }
 
@@ -6939,6 +7248,42 @@ void Runner::ace_turn(Seq & q)
 	}
 }
 
+// ACE's model and its plan for this song, for a score that begins with `opening`, when
+// this is its first turn. "" or the error.
+std::string Runner::ace_begin(JobState & js, const std::string & opening)
+{
+	if (ace != nullptr)
+	{
+		return "";
+	}
+	const double t0 = now_seconds();
+	std::string  err;
+	ace = ace_open(ace_model, ace_device, ace_gpu, true, err);
+	if (ace == nullptr)
+	{
+		return err;
+	}
+	js.ace_stats["load_seconds"] = now_seconds() - t0;
+	ace_frame_room = -1;
+	AceJob job;
+	err = ace_job(js.req, job);
+	if (!err.empty())
+	{
+		return err;
+	}
+	job.opening = opening;
+	if (const char * limit = getenv("YUE2_TEST_ACE_LIMIT"))
+	{
+		job.limit = atoi(limit);      // a score seldom reaches the real one
+	}
+	const std::string departs = ace_plan_departs(job);
+	if (!departs.empty())
+	{
+		fprintf(stderr, "%swarning: ACE's \"plan\" has %s\n", js.tag.c_str(), departs.c_str());
+	}
+	return ace_plan(*ace, job);
+}
+
 // "" or the error, which leaves the song where it cannot go on.
 std::string Runner::ace_write_turn(Seq & q)
 {
@@ -6973,36 +7318,10 @@ std::string Runner::ace_write_turn(Seq & q)
 		refuse("too little room is left under the score's token limit");
 		return "";
 	}
-	std::string err;
-	if (ace == nullptr)
+	std::string err = ace_begin(js, before);
+	if (!err.empty())
 	{
-		ace = ace_open(ace_model, ace_device, ace_gpu, true, err);
-		if (ace == nullptr)
-		{
-			return err;
-		}
-		js.ace_stats["load_seconds"] = now_seconds() - t0;
-		AceJob job;
-		err = ace_job(js.req, job);
-		if (!err.empty())
-		{
-			return err;
-		}
-		job.opening = before;
-		if (const char * limit = getenv("YUE2_TEST_ACE_LIMIT"))
-		{
-			job.limit = atoi(limit);      // a score seldom reaches the real one
-		}
-		const std::string departs = ace_plan_departs(job);
-		if (!departs.empty())
-		{
-			fprintf(stderr, "%swarning: ACE's \"plan\" has %s\n", js.tag.c_str(), departs.c_str());
-		}
-		err = ace_plan(*ace, job);
-		if (!err.empty())
-		{
-			return err;
-		}
+		return err;
 	}
 	// Its score is the whole song's: what it lacks is what YuE2 wrote since.
 	const std::string has = ace_text(*ace);
@@ -7015,7 +7334,7 @@ std::string Runner::ace_write_turn(Seq & q)
 	{
 		js.ace_over     = true;
 		js.ace_seconds += now_seconds() - t0;
-		ace_free(js);
+		if (!codes_want_ace(js.req)) { ace_free(js); }
 		refuse("the score so far leaves it no room");
 		return "";
 	}
@@ -7090,7 +7409,7 @@ std::string Runner::ace_write_turn(Seq & q)
 		js.writers  = writers;
 		js.ace_over = true;
 		writers_read(js.writers, part);
-		ace_free(js);
+		if (!codes_want_ace(js.req)) { ace_free(js); }
 	}
 	js.ace_seconds += now_seconds() - t0;
 	if (spent && part.empty())
@@ -7145,6 +7464,246 @@ std::string Runner::ace_write_turn(Seq & q)
 	return "";
 }
 
+// How many codes ACE draws between two looks at the clock for the progress line.
+static const int ACE_PLAY_STEPS = 250;
+
+// The song's prefix under the tags in force and its first `codes` codes.
+std::vector<llama_token> Runner::song_tokens(const Seq & q, size_t codes) const
+{
+	const JobState &         js  = (*states)[q.job];
+	std::vector<llama_token> out = q.g_entry >= 0 && q.guided ? semantic_prefix(js.heads[(size_t) q.g_entry], js.abc_ids) : js.prefix_sem;
+	out.insert(out.end(), q.history.begin(), q.history.begin() + (long) codes);
+	return out;
+}
+
+// SPEC_ACE §4. The players run ahead of the score's clock, by a second or two at the start and
+// more later on. So the writer in turn plays into the section that gives the codes to the other
+// one, the score cursor says where in `history` that section begins, and the codes from just
+// before there on go. False = it has not begun yet: play on. The slot is empty after this.
+bool Runner::place_turn(Seq & q, CodeTurn & next)
+{
+	JobState &         js = (*states)[q.job];
+	std::vector<float> rows;
+	const std::string  why   = cursor_replay(q, rows);
+	const int          found = why.empty() ? section_frame(rows, cursor->score(), cursor->notes(), next.line) : -1;
+	llama_memory_seq_rm(mem, q.slot, -1, -1);
+	q.pos = 0;
+	if (why.empty() && found < 0 && next.look < next.clock + CODES_LOOK_LIMIT && (int) q.history.size() < s_sem.max_tokens - 1)
+	{
+		next.look += CODES_LOOK_STEP;
+		return false;
+	}
+	next.look = -1;
+	if (found >= 0)
+	{
+		next.by    = "cursor";
+		next.heard = found;
+		next.first = found - js.writers.entries[(size_t) next.entry].lead;
+	}
+	// The turn in progress keeps a frame at least.
+	next.first = std::max(next.first, js.codes[js.code_turn].first + 1);
+	q.history.resize(std::min(q.history.size(), (size_t) next.first));
+	if (js.codes[js.code_turn].ending >= (int) q.history.size())
+	{
+		js.codes[js.code_turn].ending = -1;      // in the frames that go
+	}
+	// "sections" taken in the frames that go come again.
+	while (q.guided && q.g_next > 0 && js.guide[q.g_next - 1].frame > (int) q.history.size())
+	{
+		q.g_next--;
+		q.g_entry = (int) q.g_next - 1;
+		js.guide[q.g_next].reached = false;
+	}
+	status_clear();
+	if (found < 0 && next.first >= s_sem.max_tokens)
+	{
+		return true;      // the token limit comes first: code_turns_close says so
+	}
+	if (found < 0)
+	{
+		fprintf(stderr, "%swarning: \"writers\": the codes change hands at %% %s %d by the score's clock, frame %d: %s\n",
+		        js.tag.c_str(), next.section.c_str(), next.nth, next.first, why.empty() ? "it is not heard to begin" : why.c_str());
+	} else {
+		printf("%ssemantic: %% %s %d is heard from frame %d on, the score has it at %d: the codes change hands at %d\n",
+		       js.tag.c_str(), next.section.c_str(), next.nth, found, next.clock, next.first);
+	}
+	return true;
+}
+
+// YuE2 has played up to where ACE's turn at the codes comes.
+void Runner::code_turn_due(Seq & q)
+{
+	JobState &               js    = (*states)[q.job];
+	CodeTurn &               next  = js.codes[js.code_turn + 1];
+	std::vector<llama_token> unfed = { q.next };
+	if (next.look >= 0)
+	{
+		const bool placed = place_turn(q, next);
+		if (!placed)
+		{
+			const std::vector<llama_token> tokens = song_tokens(q, q.history.size() - 1);
+			feed_tokens(q, tokens, tokens.size(), "the song so far");
+			return;
+		}
+		unfed = song_tokens(q, q.history.size());
+	}
+	q.step     = (int) q.history.size();
+	next.first = q.step;
+	if (code_turns_skip(js.codes, js.writers.entries, js.code_turn, q.step))
+	{
+		play_on(q, q.history.size(), unfed);
+		return;
+	}
+	js.code_turn++;
+	ace_codes(q, unfed);
+}
+
+// SPEC_ACE §4. ACE's turn at the codes has begun (js.code_turn). What it draws comes back as if
+// YuE2 had drawn it: into `history`, and into the slot behind `unfed`, all but the
+// last code, which is left pending in `q.next` as keep_enter leaves it. YuE2's
+// random stream makes no draw for these frames.
+void Runner::ace_codes(Seq & q, const std::vector<llama_token> & unfed)
+{
+	const std::string err = ace_play_turn(q, unfed);
+	if (!err.empty())
+	{
+		fail_job(q, "ACE's turn at the codes: " + err);
+	}
+}
+
+std::string Runner::ace_play_turn(Seq & q, const std::vector<llama_token> & unfed)
+{
+	JobState &     js    = (*states)[q.job];
+	const double   t0    = now_seconds();
+	const size_t   begun = q.history.size();
+	const CodeTurn turn  = js.codes[js.code_turn];
+	const bool     last  = js.code_turn + 1 == js.codes.size();
+	std::vector<int32_t> codes;
+	for (const llama_token id : q.history)
+	{
+		codes.push_back((int32_t) id - CODEC_OFFSET);
+	}
+	std::string err = ace_begin(js, js.abc_text);
+	if (err.empty() && ace_frame_room < 0)
+	{
+		// A score of ACE's as it wrote it, YuE2's with its last line ended.
+		const bool open = !js.writers.ace() && !js.abc_text.empty() && js.abc_text.back() != '\n';
+		err = ace_perform(*ace, js.abc_text + (open ? "\n" : ""), s_sem.max_tokens, ace_frame_room);
+		if (const char * frames = getenv("YUE2_TEST_ACE_FRAMES"))
+		{
+			ace_frame_room = std::min(ace_frame_room, atoi(frames));      // the real one is hard to reach
+		}
+		if (err.empty() && ace_frame_room < 1 && js.codes.size() == 1)
+		{
+			return "the score leaves it no room to play the song";
+		}
+	}
+	bool ended = false;
+	bool over  = false;
+	for (bool placed = false; !placed;)
+	{
+		const int end   = last ? s_sem.max_tokens : std::min(js.codes[js.code_turn + 1].stop(), s_sem.max_tokens);
+		const int until = std::min(end, ace_frame_room);
+		while (err.empty() && !ended && (int) codes.size() < until)
+		{
+			const size_t had = codes.size();
+			err      = ace_play(*ace, codes, std::min(until, (int) had + ACE_PLAY_STEPS), last, ended);
+			sampled += (long long) (codes.size() - had);
+			const char * fails = getenv("YUE2_TEST_ACE_FAILS");      // from this many frames on
+			err = err.empty() && fails != nullptr && (int) codes.size() >= atoi(fails) ? "YUE2_TEST_ACE_FAILS" : err;
+			progress();
+		}
+		if (!err.empty())
+		{
+			return err;
+		}
+		for (size_t i = q.history.size(); i < codes.size(); i++)
+		{
+			q.history.push_back((llama_token) codes[i] + CODEC_OFFSET);
+		}
+		over   = until < end && !ended;
+		placed = last || over || js.codes[js.code_turn + 1].look < 0 || place_turn(q, js.codes[js.code_turn + 1]);
+	}
+	if (q.history.empty() && ended)
+	{
+		return "it ended the song before its first frame";
+	}
+	if (q.history.size() < codes.size())
+	{
+		ace_frame_room = -1;      // it has read codes that are not in the song: its next turn reads the song anew
+	}
+	q.step         = (int) q.history.size();
+	js.ace_frames += q.step - (int) begun;
+
+	const bool done = ended || q.step >= s_sem.max_tokens;
+	if (over)
+	{
+		code_turns_yield(js.codes, js.writers.entries, js.code_turn, q.step);
+		js.code_turn = js.codes.size() - 1;
+	} else if (!done) {
+		js.code_turn++;      // YuE2's
+		js.codes[js.code_turn].first = q.step;
+	}
+	js.ace_play_seconds += now_seconds() - t0;
+	js.ace_stats["music_tokens"]       = js.ace_frames;
+	js.ace_stats["music_seconds"]      = ace_stats(*ace).music_seconds;
+	js.ace_stats["music_turn_seconds"] = js.ace_play_seconds;
+	if (std::none_of(js.codes.begin() + (long) js.code_turn + 1, js.codes.end(), [](const CodeTurn & t) { return t.ace; }))
+	{
+		ace_free(js);
+	}
+	status_clear();
+	printf("%ssemantic: ACE Music played from %s: %d frames up to %d, %.1f s%s\n", js.tag.c_str(),
+	       turn.section.empty() ? "the start" : strf("%% %s %d", turn.section.c_str(), turn.nth).c_str(),
+	       q.step - (int) begun, q.step, now_seconds() - t0, ended ? ", and ended the song" : "");
+	if (over)
+	{
+		fprintf(stderr, "%swarning: \"writers\": ACE Music has no room for more codes, YuE2 has them from frame %d on\n",
+		        js.tag.c_str(), q.step);
+	}
+	if (done)
+	{
+		semantic_done(q, ended);
+		return "";
+	}
+	if (q.step == 0)
+	{
+		feed(q, unfed, js.prefix_sem.size(), "semantic");
+		return "";
+	}
+	play_on(q, begun, unfed);
+	return "";
+}
+
+// YuE2 plays on behind `history`, of which the codes from `begun` on are ACE's: they go into the
+// slot behind `unfed`, what it lacks of the song before them. All but the last code, which is
+// pending in `q.next` as keep_enter leaves it.
+void Runner::play_on(Seq & q, size_t begun, const std::vector<llama_token> & unfed)
+{
+	if (q.pos > 0 && q.history.size() == begun)
+	{
+		return;      // no code of ACE's, and the slot and the pending one are as they were
+	}
+	// A branch of "sections" gets what the slot gets.
+	std::vector<llama_token> tokens = unfed;
+	if (q.pos == 0)
+	{
+		tokens = song_tokens(q, q.history.size() - 1);      // measuring where the turn ends has emptied the slot
+	} else {
+		tokens.insert(tokens.end(), q.history.begin() + (long) begun, q.history.end() - 1);
+	}
+	for (Branch & b : q.branch)
+	{
+		if (b.live)
+		{
+			decode_feed(ctx, batch, tokens, b.slot, b.pos, "ACE's codes");
+			decodes++;
+		}
+	}
+	feed_tokens(q, tokens, (size_t) q.pos + tokens.size(), "ACE's codes");
+	q.next = q.history.back();
+}
+
 // ACE's model goes; what its turns took is kept.
 void Runner::ace_free(JobState & js)
 {
@@ -7162,15 +7721,13 @@ void Runner::ace_free(JobState & js)
 	ace = nullptr;
 }
 
-// The score of a "writers" job is written: ACE's model goes, before the semantic
-// phase needs the memory, and what did not come out as asked is said.
+// The score of a "writers" job is written: ACE's model goes unless it plays too, and
+// what did not come out as asked is said.
 void Runner::ace_done(JobState & js)
 {
-	ace_free(js);
-	if (!js.ace_stats.is_null())
+	if (std::none_of(js.codes.begin(), js.codes.end(), [](const CodeTurn & t) { return t.ace; }))
 	{
-		js.ace_stats["score_tokens"] = js.ace_tokens;
-		js.ace_stats["turn_seconds"] = js.ace_seconds;
+		ace_free(js);
 	}
 
 	// A last line without its newline, or lines cut from a truncated score.
@@ -7446,13 +8003,40 @@ void Runner::finish_job(Seq & q)
 	JobState & js      = (*states)[q.job];
 	const bool stopped = !js.runaway.trigger.empty();
 	status_clear();
+	ace_free(js);
+	if (!js.ace_stats.is_null())
+	{
+		js.ace_stats["score_tokens"] = js.ace_tokens;
+		js.ace_stats["turn_seconds"] = js.ace_seconds;
+	}
+	if (!js.codes.empty())
+	{
+		code_turns_close(js.codes, js.writers.entries, js.code_turn, (int) q.history.size());
+		for (size_t i = 0; i < js.writers.entries.size(); i++)
+		{
+			const WriterEntry & e = js.writers.entries[i];
+			if (e.note.find("no codes of its own") != std::string::npos)
+			{
+				fprintf(stderr, "%swarning: \"writers\" entry %zu: %s\n", js.tag.c_str(), i + 1, e.note.c_str());
+			}
+		}
+		for (const CodeTurn & t : js.codes)
+		{
+			if (t.ending >= 0)
+			{
+				fprintf(stderr, "%swarning: \"writers\": YuE2 wanted to end the song at frame %d and had to play on to the next "
+				        "writer's turn\n", js.tag.c_str(), t.ending);
+			}
+		}
+	}
 	if (stopped)
 	{
 		js.runaway.tokens = (int) js.abc_ids.size();
 		printf("%s%s\n", js.tag.c_str(), js.runaway.describe().c_str());
 	} else {
-		printf("%ssemantic: %d tokens in %.2f s = %.2f tok/s%s\n", js.tag.c_str(),
+		printf("%ssemantic: %d tokens in %.2f s = %.2f tok/s%s%s\n", js.tag.c_str(),
 		       js.st_sem.output_tokens, js.st_sem.seconds, js.st_sem.output_tps,
+		       js.ace_frames > 0 ? strf(", ACE Music's part %d in %.2f s", js.ace_frames, js.ace_play_seconds).c_str() : "",
 		       js.st_sem.truncated ? " (TRUNCATED)" : "");
 	}
 
@@ -7533,7 +8117,7 @@ void Runner::finish_job(Seq & q)
 		a.negative      = js.negative_prefix.empty() ? nullptr : &js.negative_prefix;
 		a.draft_trace   = draft != nullptr && dp.trace && !dp.extract_only ? &js.draft_trace : nullptr;
 		a.runaway       = stopped ? &js.runaway : nullptr;
-		const json writers = js.req.has_writers ? json_writers(js.writers, js.ace_stats) : json();
+		const json writers = js.req.has_writers ? json_writers(js.writers, js.codes, js.ace_stats) : json();
 		a.writers       = js.req.has_writers ? &writers : nullptr;
 		a.ace_plan      = js.ace_plan;
 		write_artifacts(a);
@@ -7660,26 +8244,15 @@ void Runner::cursor_show(Seq & q)
 	}
 }
 
-// The finished song's cursor_trace.npy and cursor_map.json: its prefix and codes
-// (what prefix.npy and semantic.npy hold) go through the model once more, in the
-// slot they were written in, as far as the cursor heads' layers. Kept frames are
-// in it, and nothing the song was sampled from is touched. The slot is left with
-// a cache that is only good for clearing, which finish_job does next. A trace
-// that cannot be made is a warning: the song is what matters.
-void Runner::cursor_trace(Seq & q)
+// What the cursor heads read at every code of `history`: a CURSOR_COLUMNS row each, or why
+// they cannot be. The request's own prefix and the codes go through the model once more, in the song's
+// slot, as far as the heads' layers: the slot is only good for clearing afterwards.
+std::string Runner::cursor_replay(Seq & q, std::vector<float> & rows)
 {
-	const JobState &         js  = (*states)[q.job];
-	const std::string &      dir = (*jobs)[q.job].artifacts;
-	const double             t0  = now_seconds();
-	std::vector<llama_token> feed(js.prefix_sem.begin(), js.prefix_sem.end());
-	std::vector<float>       rows;
+	const JobState &         js   = (*states)[q.job];
+	std::vector<llama_token> feed = js.prefix_sem;
 	std::string              why;
 	feed.insert(feed.end(), q.history.begin(), q.history.end());
-	if (q.history.empty())
-	{
-		return;
-	}
-
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
 	for (size_t at = 0; at < feed.size() && why.empty();)
 	{
@@ -7699,6 +8272,26 @@ void Runner::cursor_trace(Seq & q)
 		}
 		at += n;
 	}
+	return why;
+}
+
+// The finished song's cursor_trace.npy and cursor_map.json: its prefix and codes
+// (what prefix.npy and semantic.npy hold) go through the model once more, in the
+// slot they were written in, as far as the cursor heads' layers. Kept frames are
+// in it, and nothing the song was sampled from is touched. The slot is left with
+// a cache that is only good for clearing, which finish_job does next. A trace
+// that cannot be made is a warning: the song is what matters.
+void Runner::cursor_trace(Seq & q)
+{
+	JobState &               js  = (*states)[q.job];
+	const std::string &      dir = (*jobs)[q.job].artifacts;
+	const double             t0  = now_seconds();
+	std::vector<float>       rows;
+	if (q.history.empty())
+	{
+		return;
+	}
+	std::string why = cursor_replay(q, rows);
 	if (why.empty())
 	{
 		why = cursor_write(dir, rows, js.words, *cursor);
@@ -7710,6 +8303,37 @@ void Runner::cursor_trace(Seq & q)
 	}
 	printf("%scursor:   word and note of %zu frames in %.2f s\n", js.tag.c_str(), q.history.size(),
 	       now_seconds() - t0);
+	if (js.codes.empty())
+	{
+		return;
+	}
+
+	// Where the players had the sections at which the codes changed hands (SPEC_ACE §4).
+	for (CodeTurn & t : js.codes)
+	{
+		t.cursor = section_frame(rows, cursor->score(), cursor->notes(), t.line);
+		if (t.cursor >= 0)
+		{
+			printf("%scursor:   %% %s %d begins at frame %d; the score has it at %d, and %s from %d on\n", js.tag.c_str(),
+			       t.section.c_str(), t.nth, t.cursor, t.clock, t.ace ? "ACE Music played" : "YuE2 sang", t.first);
+			if (std::string(t.by) == "frame" && std::abs(t.cursor - t.first) > CODES_FAR)
+			{
+				fprintf(stderr, "%swarning: \"writers\" entry %d: its \"frame\" %d is %.1f s %s where %% %s %d is heard\n", js.tag.c_str(),
+				        t.entry + 1, t.first, std::abs(t.cursor - t.first) / SEMANTIC_FPS, t.first < t.cursor ? "before" : "behind",
+				        t.section.c_str(), t.nth);
+			}
+		}
+	}
+	write_file_or_die(dir + "/writers.json", dump_py(json_writers(js.writers, js.codes, js.ace_stats)));
+	std::string text;
+	why = read_file(dir + "/plan_manifest.json", text);
+	if (!why.empty())
+	{
+		die("%s", why.c_str());
+	}
+	json manifest = json::parse(text);
+	manifest["writers.json"] = sha256_file_hex(dir + "/writers.json");
+	write_file_or_die(dir + "/plan_manifest.json", dump_py(manifest));
 }
 
 void Runner::run()
@@ -9656,7 +10280,7 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 			const uint64_t  own = std::filesystem::file_size(p.model, ec);
 			if (ace_err.empty() && !ec && !p.prefix_only)
 			{
-				ace_err = ace_memory_error(p.ace_model, p.device, p.gpu, own);
+				ace_err = ace_memory_error(p.ace_model, p.device, p.gpu, true, own);
 			}
 			if (!ace_err.empty())
 			{

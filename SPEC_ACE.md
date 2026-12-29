@@ -51,6 +51,9 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   `sections` it does): the entries say who writes a section.
 - `score`, `semantic`: `"yue2"` or `"ace"`. A missing one: `score` keeps the
   previous entry's writer, `semantic` is `"yue2"`. At least one must be given.
+- `frame`, `lead_frames`: where the codes change hands, for an entry with a `section` and a
+  `semantic` (§4). `frame`: exactly there, 25 to the second, increasing from entry to entry.
+  `lead_frames` (default 12, 0 to 250): so long before the section is heard to begin. One of them.
 - `ace` is optional. `caption` defaults to `style`, `lyrics` to `lyrics`, `seed`
   to `seed`. ACE's lyrics may carry arrangement notes in the section tags
   (`[Chorus - Full Orchestra]`), YuE2's may not, hence two fields. `plan`: a
@@ -115,13 +118,20 @@ the intro, YuE2 sings the song.
 - **YuE2** is fed ACE's codes as if it had drawn them; its history, penalty window and
   random stream go on. How the stream is counted over frames it did not draw is written
   down in STATUS.
-- **The end token** is barred while an entry that changes the writer is still to come, for
-  either model. An entry whose frame is never reached (`--max-semantic`) is a warning.
-- **When.** By default the score's clock: the section's first bar, `lead_frames` before it.
-  Players drift from that clock, so an entry may say `"frame": N` instead of trusting it
-  (semantic only; the score still turns at the section). For every turn, `writers.json`
-  gives the frame it was made at and the frame where the lyric cursor's trace found the
-  section to begin, so that the drift can be seen and corrected.
+- **The end token** does not end the song while an entry that changes the writer is still to
+  come. ACE's is masked. YuE2's is drawn again without it: masked from the start it would change the
+  codes before the first handover. So YuE2 may play on past its own ending: a warning, and
+  `wanted_end_frame` in `writers.json`. An entry whose frame is never reached (`--max-semantic`) is a warning.
+- **When.** The score's clock is no place for the switch: by it ACE sang the first word
+  itself in three intros of three, and players run seconds ahead of it late in a song. So the
+  model in turn plays past the bar, YuE2's lyric cursor finds where the section really
+  begins, and the codes are cut `lead_frames` (default 12) before that. The clock is the
+  fallback, with a warning: no cursor trace, or the section not found. `"frame": N` is
+  obeyed as it stands, with a warning when the section is heard far from there. `writers.json` gives
+  the clock, the place as measured on the way, the same in the finished song's trace, and the switch.
+- **No room.** ACE without room for the score or for more codes leaves the rest to YuE2, with a warning.
+  An error only when the whole song is ACE's and there is room for none of it.
+- Codes ACE drew and lost to a cut are in its state: a later turn of its reads the song anew.
 - Refused, before anything loads: `semantic_keep`, `cfg_scale` other than 1, `guidance`,
   and `--draft` beside an ACE semantic turn, until one of them is wanted.
 - `sections` go on applying to YuE2's frames.

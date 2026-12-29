@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-# Turns at one score (SPEC_ACE.md section 6, milestone 2), with both models:
+# Turns at one score and at the audio codes (SPEC_ACE.md section 6, milestones 2 and 3), with both models:
 #
 #	tests/ace_turns.py --yue2 build/yue2 --ar yue2-ar-q8_0.gguf --ace ACE-Music-V1-Flash-lm-BF16.gguf [--gpu N | --cpu] [--keep DIR]
 #
 #	- every section to YuE2 is a request without "writers", every section to ACE is ace-score;
 #	- a mixed score is the opening model's own score up to the first handover;
 #	- at every seam, and in every section, both voices have equally many bars, and ACE
-#	  changes neither L: nor K: nor the voices.
+#	  changes neither L: nor K: nor the voices;
+#	- YuE2's codes are its own alone up to the first handover, and a "frame" is obeyed;
+#	- ACE plays the opening: YuE2 comes in lead_frames before the place where the cursor finds its section;
+#	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
+#	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Eight runs, about two minutes on a desktop card. Exit 0 = every case held.
+# Fourteen runs, about four minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -79,20 +83,29 @@ def main():
 	root = a.keep or temp.name
 	device = ["--cpu"] if a.cpu else ["--gpu", a.gpu]
 
-	def run(name, writers=None, alone=False):
+	logs = {}
+
+	def run(name, writers=None, alone=False, frames=50, args=(), env=None, more=None, beside=None):
 		out = os.path.join(root, name)
 		os.makedirs(out, exist_ok=True)
 		request = {"style": STYLE, "lyrics": LYRICS, "seed": 1, "ace": {"language": "en"}}
+		request.update(more or {})
 		if writers:
 			request["writers"] = writers
 		with open(out + ".json", "w", encoding="utf-8") as f:
 			json.dump(request, f)
 		cmd = [a.yue2, "ace-score", "-m", a.ace] if alone else \
-			[a.yue2, "ar", "-m", a.ar, "--ace", a.ace, "--max-semantic", "50"]
-		done = subprocess.run(cmd + ["--request", out + ".json", "--artifacts", out] + device,
-			stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+			[a.yue2, "ar", "-m", a.ar, "--ace", a.ace, "--max-semantic", str(frames)]
+		job = ["--request", out + ".json", "--artifacts", out]
+		if beside:
+			with open(out + "_list.json", "w", encoding="utf-8") as f:
+				json.dump([{"request": os.path.abspath(p) + ".json", "artifacts": os.path.abspath(p)} for p in (out, beside)], f)
+			job = ["--requests", out + "_list.json", "--parallel", "1"]
+		done = subprocess.run(cmd + job + device + list(args),
+			stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {})))
 		if done.returncode != 0:
 			sys.exit("%s: exit %d\n%s" % (name, done.returncode, done.stdout.decode(errors="replace")[-3000:]))
+		logs[name] = done.stdout.decode(errors="replace")
 		return out
 
 	def read(out, name):
@@ -101,6 +114,13 @@ def main():
 
 	def score(out):
 		return read(out, "score.abc").decode().split("\n")
+
+	# The codes of semantic.npy, each as bytes.
+	def codes(out):
+		data = read(out, "semantic.npy")
+		at = 10 + int.from_bytes(data[8:10], "little")
+		size = int(re.search(rb"'descr': '<i(\d)'", data[:at])[1])
+		return [data[i:i + size] for i in range(at, len(data), size)]
 
 	yue2 = run("yue2")
 	ace = run("ace", alone=True)
@@ -136,6 +156,49 @@ def main():
 			check(rows and not uneven, "%s: as many bars of Vocal as of Ins in %d sections %s" % (name, len(rows), "; ".join(uneven)))
 			moved = [f for f in fields if f[1][0] in "LK"]
 			check(not moved, "%s: L:, K: and the voices stay %s" % (name, moved or ""))
+
+	# The codes. The score is YuE2's own in the first of these, so its codes can be compared.
+	own = codes(run("yue2_codes", frames=300))
+	names = [r["name"] for r in sections(score(yue2))[0]]
+	out = run("codes_by_frame", [{"score": "yue2"}, {"section": names[1], "nth": names[:2].count(names[1]), "semantic": "ace", "frame": 100},
+		{"section": "*", "semantic": "yue2", "frame": 200}], frames=300)
+	mixed = codes(out)
+	spans = [(c["writer"], c["first_frame"], c["last_frame"]) for c in json.loads(read(out, "writers.json"))["codes"]]
+	check(read(out, "score.abc") == read(yue2, "score.abc"), "codes_by_frame: the score as without \"writers\"")
+	check(spans == [("yue2", 0, 99), ("ace", 100, 199), ("yue2", 200, 299)] and len(mixed) == 300, "codes_by_frame: %s" % spans)
+	check(mixed[:100] == own[:100] and mixed[100:200] != own[100:200], "codes_by_frame: YuE2's codes as alone up to the handover")
+
+	names = [r["name"] for r in sections(score(ace))[0]]
+	if len(names) < 2:
+		check(False, "ACE's score has a second section")
+	else:
+		out = run("codes_by_cursor", [{"score": "ace", "semantic": "ace"},
+			{"section": names[1], "nth": names[:2].count(names[1]), "score": "yue2", "semantic": "yue2"}], frames=1500)
+		turns = json.loads(read(out, "writers.json"))["codes"]
+		check([t["writer"] for t in turns] == ["ace", "yue2"] and turns[1]["placed_by"] == "cursor" and
+			turns[1]["heard_frame"] - 12 == turns[1]["first_frame"], "codes_by_cursor: %s" % turns[1:])
+
+	# The longest prefix of a list decides how many tokens are read at once, and that moves the
+	# logits a little: the same second song beside both makes the two alike.
+	greedy = ["--greedy"]
+	own = os.path.join(root, "yue2_codes")
+	long = os.path.join(root, "long")
+	with open(long + ".json", "w", encoding="utf-8") as f:
+		json.dump({"style": STYLE, "lyrics": LYRICS, "seed": 1, "abc": read(own, "score.abc").decode(),
+			"semantic_keep": {"file": os.path.abspath(os.path.join(own, "semantic.npy")), "frames": 300}}, f)
+	names = [r["name"] for r in sections(score(run("greedy", args=greedy)))[0]]
+	out = run("no_room", [{"score": "yue2"}, {"section": names[1], "nth": names[:2].count(names[1]), "semantic": "ace"}],
+		frames=700, args=greedy, env={"YUE2_TEST_ACE_FRAMES": "1"}, beside=long)
+	found = re.search(r"change hands at (\d+)", logs["no_room"])
+	check(bool(found), "no_room: the cursor places the turn")
+	if found:
+		at = int(found[1])
+		kept = run("kept", frames=700, args=greedy, beside=long, more={"abc": read(out, "score.abc").decode(),
+			"semantic_keep": {"file": os.path.abspath(os.path.join(out, "semantic.npy")), "frames": at}})
+		turns = json.loads(read(out, "writers.json"))["codes"]
+		check([t["writer"] for t in turns] == ["yue2"], "no_room: all codes YuE2's")
+		check(len(codes(out)) > at + 100 and codes(out) == codes(kept), "no_room: %d codes, from %d on as after a fresh prefill"
+			% (len(codes(out)), at))
 
 	print("%s: %d failures" % ("FAIL" if failures else "PASS", failures))
 	return failures != 0

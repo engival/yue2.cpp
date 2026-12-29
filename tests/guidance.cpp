@@ -789,8 +789,25 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"writers\": [{\"section\": \"verse\"}]", "entry 1 needs a \"score\" or a \"semantic\"", "no writer" },
 	{ "\"writers\": [{\"score\": \"suno\"}]",  "\"score\" must be \"yue2\" or \"ace\"", "a third writer" },
 	{ "\"writers\": [{\"score\": null}]",      "\"score\" must be \"yue2\" or \"ace\"", "null for a writer" },
-	{ "\"writers\": [{\"score\": \"ace\", \"semantic\": \"ace\"}]", "\"semantic\": \"ace\" is not built yet",
-	  "milestone 3's key" },
+	{ "\"writers\": [{\"score\": \"ace\", \"semantic\": \"ace\"}, {\"section\": \"verse\", \"score\": \"yue2\"}, "
+	  "{\"section\": \"bridge\", \"semantic\": \"ace\", \"frame\": 2000}, "
+	  "{\"section\": \"*\", \"semantic\": \"yue2\", \"lead_frames\": 0}]", nullptr, "every form of the codes" },
+	{ "\"writers\": [{\"score\": \"ace\", \"semantic\": \"ace\"}], "
+	  "\"sections\": [{\"section\": \"verse\", \"style\": \"brass band\"}]", nullptr, "ACE's codes beside sections" },
+	{ "\"writers\": [{\"semantic\": \"suno\"}]", "\"semantic\" must be \"yue2\" or \"ace\"", "a third player" },
+	{ "\"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\", \"frame\": 0}]", "\"frame\" must be an integer in [1", "frame 0" },
+	{ "\"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\", \"lead_frames\": 251}]",
+	  "\"lead_frames\" must be an integer in [0, 250]", "a long lead" },
+	{ "\"writers\": [{\"semantic\": \"ace\", \"frame\": 9}]", "they need a \"section\" and a \"semantic\"", "a frame of the start" },
+	{ "\"writers\": [{\"section\": \"verse\", \"score\": \"ace\", \"frame\": 9}]",
+	  "they need a \"section\" and a \"semantic\"", "a frame of the score" },
+	{ "\"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\", \"frame\": 9, \"lead_frames\": 9}]", "one of them", "both" },
+	{ "\"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\", \"frame\": 900}, {\"section\": \"*\", \"score\": \"ace\"}, "
+	  "{\"section\": \"bridge\", \"semantic\": \"yue2\", \"frame\": 900}]", "entry 3: frame 900 is not behind entry 1's 900",
+	  "frames out of order" },
+	{ "\"writers\": [{\"semantic\": \"ace\"}], \"cfg_scale\": 2", "is not supported with a \"cfg_scale\"", "a guided render" },
+	{ "\"writers\": [{\"semantic\": \"ace\"}], \"guidance\": [{\"frame\": 0, \"against\": {\"blank\": [[0, 1.0]]}}]",
+	  "is not supported with \"guidance\"", "a guidance block" },
 	{ "\"writers\": [{\"score\": \"ace\", \"form\": 1}]", "entry 1: unknown key \"form\"", "an unknown key" },
 	{ "\"writers\": [{\"score\": \"ace\"}, {\"score\": \"yue2\"}]", "entry 2 needs a \"section\"", "a second start" },
 	{ "\"writers\": [{\"nth\": 2, \"score\": \"ace\"}]", "entry 1 needs a \"section\"", "nth of nothing" },
@@ -1239,6 +1256,119 @@ void run_writers()
 		WriterTurns o = writers_start(opens);
 		writers_refuse(o, "no");
 		check(!o.ace() && o.turns.size() == 1 && writers_read(o, "% verse\n"), "writers_refuse at the start", "", "");
+	}
+
+	// Whose turn it is at the codes: "writer first-last" per turn. 4/4 at 120: a bar is 50 frames.
+	{
+		const std::string song = "X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\n% intro\nV: Vocal\nZ4|\nV: Ins\nZ4|\n"
+		                         "% verse\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n% bridge\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n"
+		                         "% chorus\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n";
+		const auto entry = [](const char * section, bool codes, int frame = -1)
+		{
+			WriterEntry e;
+			e.section = section;
+			e.codes   = codes;
+			e.frame   = frame;
+			return e;
+		};
+		const struct { const char * name; std::vector<WriterEntry> entries; int frames; std::string turns, notes; } spans[] = {
+			{ "intro",             { entry("", true), entry("verse", false) },            500, "ace 0-164;yue2 165-499;", "|" },
+			{ "its own frame",     { entry("", true), entry("verse", false, 177) },       500, "ace 0-176;yue2 177-499;", "|" },
+			{ "middle",            { entry("bridge", true), entry("*", false) },          500, "yue2 0-264;ace 265-364;yue2 365-499;", "|" },
+			{ "the first section", { entry("intro", true), entry("*", false) },           500, "ace 0-164;yue2 165-499;", "|" },
+			{ "no change",         { entry("", false), entry("verse", false) },           500, "yue2 0-499;", "|" },
+			{ "ACE keeps it",      { entry("", true), entry("verse", true), entry("bridge", false) }, 500, "ace 0-264;yue2 265-499;", "||" },
+			{ "never comes",       { entry("", true), entry("outro", false) },            500, "ace 0-499;", "|" },
+			{ "never comes, but has a frame", { entry("", true), entry("outro", false, 90) }, 500, "ace 0-89;yue2 90-499;", "|" },
+			{ "the song is over",  { entry("", true), entry("bridge", false) },           265, "ace 0-264;",
+			  "|no codes of its own: frame 265 is behind the song's end at 265" },
+			{ "overtaken",         { entry("verse", true, 300), entry("bridge", false) }, 500, "yue2 0-499;",
+			  "no codes of its own: entry 2 takes them from frame 265|" },
+		};
+		for (const auto & c : spans)
+		{
+			WriterTurns t = writers_start(c.entries);
+			writers_read(t, song);
+			std::vector<CodeTurn> turns = code_turns(t.entries);
+			code_turns_close(turns, t.entries, turns.size() - 1, c.frames);
+			std::string got, notes;
+			for (const CodeTurn & k : turns)
+			{
+				got += strf("%s %d-%d;", k.ace ? "ace" : "yue2", k.first, k.last);
+			}
+			for (size_t i = 0; i < t.entries.size(); i++)
+			{
+				notes += (i > 0 ? "|" : "") + t.entries[i].note;
+			}
+			check(got == c.turns, strf("code_turns(%s)", c.name).c_str(), got, c.turns);
+			check(notes == c.notes, strf("code_turns(%s): notes", c.name).c_str(), notes, c.notes);
+		}
+
+		// The section of a "*" by its name, and where the clock has it.
+		WriterTurns t = writers_start({ entry("bridge", true), entry("*", false) });
+		writers_read(t, song);
+		std::vector<CodeTurn> turns = code_turns(t.entries);
+		check(turns.size() == 3 && turns[2].section == "chorus" && turns[2].nth == 1 && turns[2].clock == 400 && turns[2].line == 21,
+		      "code_turns: the section of a \"*\"", strf("%s, line %d", turns.back().section.c_str(), turns.back().line), "chorus, line 21");
+
+		// ACE out of room: in its turn, before it, before the song.
+		std::vector<CodeTurn> in = turns, before = turns, start = code_turns(t.entries);
+		start.erase(start.begin());
+		code_turns_yield(in, t.entries, 1, 300);
+		code_turns_yield(before, t.entries, 1, 265);
+		code_turns_yield(start, t.entries, 0, 0);
+		check(in.size() == 3 && !in[2].ace && in[2].first == 300 && before.size() == 1 && !before[0].ace && start.size() == 1 &&
+		      !start[0].ace && start[0].first == 0 && t.entries[0].note.find("no room for codes from frame 300 on") != std::string::npos,
+		      "code_turns_yield", strf("%zu, %zu, %zu turns", in.size(), before.size(), start.size()), "3, 1, 1 turns");
+
+		// ... and the song ends right there, or a frame later.
+		for (int frames : { 300, 301 })
+		{
+			std::vector<CodeTurn> end = in;
+			t.entries[1].note.clear();
+			code_turns_close(end, t.entries, 2, frames);
+			const std::string got = strf("%zu turns to %d, \"%s\"", end.size(), end.back().last, t.entries[1].note.c_str());
+			const std::string want = strf("%d turns to %d, \"\"", frames == 300 ? 2 : 3, frames - 1);
+			check(got == want, "code_turns_close behind code_turns_yield", got, want);
+		}
+
+		// The token limit came before a turn that was still to be placed.
+		std::vector<CodeTurn> cut = turns;
+		t.entries[0].note.clear();
+		code_turns_close(cut, t.entries, 0, 270);
+		check(cut.size() == 1 && cut[0].last == 269 && t.entries[0].note == "no codes of its own: the song ended at 270, before the "
+		      "section was looked for", "code_turns_close at a turn not begun", t.entries[0].note, "YuE2 to 269");
+
+		// ACE's turn was placed behind the beginning of the next one, or before it.
+		std::vector<CodeTurn> none = turns, some = turns;
+		t.entries[0].note.clear();
+		const bool skipped = code_turns_skip(none, t.entries, 0, 365), stays = !code_turns_skip(some, t.entries, 0, 364);
+		check(skipped && stays && none.size() == 1 && !none[0].ace && some.size() == 3 && !code_turns_skip(some, t.entries, 1, 400) &&
+		      t.entries[0].note == "no codes of its own: entry 2 takes them from frame 365", "code_turns_skip", t.entries[0].note, "one turn");
+
+		// Where the trace has a section: the frame its notes come to stay.
+		const ScoreNotes notes = score_notes(song);
+		std::vector<float> rows;
+		const auto play = [&](const char * label, int frames)
+		{
+			const size_t at = song.find(label);
+			const int    n  = (int) (std::lower_bound(notes.begin.begin(), notes.begin.end(), (int) at) - notes.begin.begin());
+			for (int i = 0; i < frames; i++)
+			{
+				std::vector<float> row(CURSOR_COLUMNS, 0.0f);
+				row[CT_NOTE] = (float) n;
+				rows.insert(rows.end(), row.begin(), row.end());
+			}
+		};
+		play("% intro", 100);
+		play("% bridge", 10);      // a glance ahead
+		play("% intro", 90);
+		play("% verse", 60);
+		play("% bridge", 7);       // too short to tell
+		const std::string got = strf("%d %d %d %d %d %d", section_frame(rows, song, notes, 6), section_frame(rows, song, notes, 11),
+			section_frame(rows, song, notes, 16), section_frame(rows, song, notes, 21), section_frame(rows, song, notes, 0),
+			section_frame(rows, song, notes, 99));
+		check(got == "0 200 -1 -1 -1 -1", "section_frame", got, "0 200 -1 -1 -1 -1");
 	}
 
 	// Where a part that has to be cut can end: whole lines, both voices equally far.

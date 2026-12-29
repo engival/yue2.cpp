@@ -133,7 +133,7 @@ combine:
 | `sections` | tag swaps at named score sections |
 | `handover`, `base_take` | pass the song from one style's take to another's at a cut |
 | `semantic_keep` | keep the first N frames of an earlier render |
-| `writers` | YuE2 and ACE Music's model take turns at the score, section by section ("Write the score in turns") |
+| `writers` | YuE2 and ACE Music's model take turns at the score, and at the audio codes, section by section ("Write the score in turns", "Play the song in turns") |
 | `ace` | what ACE Music's model is asked, for `writers` and `yue2 ace-score` ("Let ACE Music write the score") |
 
 **Lyrics and scores from files.** `"lyrics_file"`, `"abc_file"` and
@@ -1027,14 +1027,46 @@ build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash
   with a warning; so it does when ACE's turn comes and there is no room for one.
 - The artifacts get `writers.json` (which lines are whose; also in `plan.json` and `result.json`) and
   `ace_plan.yaml`. `request.json` does not carry the block.
-- ACE's model is loaded at its first turn, beside YuE2's, and freed when the score is written. It needs its file's
-  size and 0.44 GiB more: 4.1 GiB free for the BF16 GGUF, on top of the 3.7 GiB that YuE2's Q8_0 AR takes.
+- ACE's model is loaded at its first turn, beside YuE2's, and freed after its last one: when the score is written, or
+  later if it plays too ("Play the song in turns"). It needs its file's size and 1 GiB more, also for the score alone, as it has
+  to read what YuE2 wrote (`yue2 ace-score`: 0.44 GiB): 4.7 GiB free for the BF16 GGUF, on top of the 3.7 GiB that YuE2's Q8_0 AR takes.
   With less the request is refused, before anything loads if that can be told by then.
 - An error in ACE's turn ends that song only, with `--continue-on-error`. A damaged GGUF ends the program from
   within ACE's loader.
 
 Not with `abc`, `abc_template`, `cfg_score`, `handover`, `cot` other than `full`, `--draft` or
-several songs side by side. `"semantic": "ace"` is not built yet.
+several songs side by side.
+
+### Play the song in turns (`"semantic"` in `writers`)
+
+Both models write the same audio codes, so either can perform a section too. The use this was built for: ACE
+composes and plays the intro, YuE2 writes the rest and sings the song.
+
+```json
+{ "style": "…", "lyrics": "…", "writers": [ { "score": "ace", "semantic": "ace" }, { "section": "verse", "score": "yue2", "semantic": "yue2" } ] }
+```
+
+- `"semantic"` is `"yue2"` or `"ace"`. An entry without it, or with `score` alone, gives the codes to YuE2. An
+  entry may have `semantic` alone.
+- **Where the codes change hands.** Players run ahead of the score's bar count, by one to ten seconds, so the
+  change is not made there. Whoever plays goes on past the section's bar until the lyric and score cursor
+  hears its first note; the codes are cut `"lead_frames"` (default 12 of 25 a second, 0 to 250) before that
+  note, and the other model plays from there. When the cursor doesn't find the section within 30 s, or can't be
+  used, the change is made 35 frames before the bar, with a warning.
+- `"frame": N` in an entry makes the change exactly there. It moves the codes only; the score still turns at the section.
+- `writers.json` lists under `codes` who played which frames, and for every change the section's bar by
+  the score (`clock_frame`), the place the cursor heard it on the way (`heard_frame`) and in the finished song
+  (`cursor_frame`), and what decided (`placed_by`). A `frame` more than 2 s from the latter is a warning.
+  A seam that sounds wrong: listen, then set `frame` or `lead_frames`.
+- With every section ACE's the codes are those of ACE Music's own program. YuE2's codes up to the first change are those it writes
+  alone.
+- No model ends the song before the last change. When YuE2 wants to, it plays on, with a warning, and
+  `wanted_end_frame` in `writers.json` says from where.
+- When ACE has no room for the score or for more codes, YuE2 plays on, with a warning.
+- `sections` go on applying to YuE2's frames. Together with a section guided against another (`against`)
+  the bar count places the change.
+
+Not with `guidance`, `cfg_scale` other than 1 or `semantic_keep`.
 
 ## Flow-match the semantic tokens into a latent (`yue2-nar`)
 

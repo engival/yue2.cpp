@@ -1,7 +1,7 @@
 // yue2-ace-writer: a model test of src/ace_writer.hpp through its interface alone.
 // Pausing at every section line, saving and going back, adding text, taking a token
 // back, a small limit, a plan for a score that has begun, a song started over in the
-// middle, and every call at a point where it has no place.
+// middle, the codes in turns, and every call at a point where it has no place.
 //
 //	build_ace/yue2-ace-writer -m ACE-Music-V1-Flash-lm-BF16.gguf [--gpu N | --cpu]
 //
@@ -217,9 +217,69 @@ int main(int argc, char ** argv)
 	check(write(*w, false, text) == ACE_BUDGET && ace_stats(*w).score_tokens == 60 &&
 	      whole.score.compare(0, ace_text(*w).size(), ace_text(*w)) == 0, "and the score ends there, the same so far");
 
+	// The codes: in one go, in pieces, and behind another writer's.
+	std::vector<int32_t> codes;
+	bool                 ended  = false;
+	int                  frames = 0;
+	must(ace_plan(*w, job));
+	check(!ace_play(*w, codes, 10, true, ended).empty(), "ace_play before ace_perform is an error");
+	const auto play = [&](std::vector<int32_t> & c, int until, bool may_end) { must(ace_play(*w, c, until, may_end, ended)); };
+	must(ace_perform(*w, whole.score, 9000, frames));
+	check(frames == 9000, "room for " + std::to_string(frames) + " codes");
+	check(!ace_write(*w, nullptr, why).empty() && !ace_append(*w, "z4|\n").empty() && !ace_save(*w).empty(),
+	      "ace_write, ace_append, ace_save after ace_perform are errors");
+	play(codes, 9000, true);
+	check(ended && codes.size() > 500, "ACE ends the song after " + std::to_string(codes.size()) + " codes");
+	const std::vector<int32_t> song = codes;
+	check(!ace_play(*w, codes, 9000, true, ended).empty(), "ace_play after the end is an error");
+
+	must(ace_perform(*w, whole.score, 0, frames));
+	check(frames == 0 && !ace_play(*w, codes, 1, true, ended).empty(), "no room for codes is no error, playing then is");
+	must(ace_perform(*w, whole.score, 300, frames));
+	codes.clear();
+	for (int until = 0; until <= 300; until += 60)
+	{
+		play(codes, until, until == 300);
+	}
+	check(codes == std::vector<int32_t>(song.begin(), song.begin() + 300), "played in pieces: the same codes");
+	check(!ace_play(*w, codes, 301, true, ended).empty(), "more codes than ace_perform was told are an error");
+	codes[7]++;
+	check(!ace_play(*w, codes, 300, true, ended).empty(), "other codes than it has are an error");
+
+	// Another writer's codes in the middle (the song's own from further on), then ACE again.
+	// The same in a fresh cache, read one by one as they were drawn and then in one piece.
+	std::vector<int32_t> mixed;
+	must(ace_perform(*w, whole.score, 400, frames));
+	play(mixed, 100, false);
+	mixed.insert(mixed.end(), song.begin() + 300, song.begin() + 400);
+	const std::vector<int32_t> given = mixed;
+	play(mixed, 400, false);
+	must(ace_perform(*w, whole.score, 400, frames));
+	for (size_t i = 0; i < 100; i++)
+	{
+		codes.assign(given.begin(), given.begin() + (long) i);
+		play(codes, (int) i, false);
+	}
+	check(codes.size() == 99, "ace_play with nothing to draw only reads");
+	codes = given;
+	play(codes, 400, false);
+	check(codes == mixed && mixed.size() == 400, "a turn resumed = the turn after a fresh prefill in the same order");
+	must(ace_perform(*w, whole.score, 400, frames));
+	codes = given;
+	play(codes, 400, false);
+	size_t alike = given.size();
+	while (alike < 400 && codes[alike] == mixed[alike]) { alike++; }
+	printf("     after a prefill in one piece %zu of 300 codes are the same\n", alike - given.size());
+
+	// Behind its own last code ACE wants to end. It cannot while another writer is to come.
+	codes = song;
+	must(ace_perform(*w, whole.score, (int) song.size() + 100, frames));
+	play(codes, (int) song.size() + 100, false);
+	check(!ended && codes.size() == song.size() + 100, "without may_end the song goes on");
+
 	// Memory: nothing fits beside something that takes all there is.
-	check(ace_memory_error(model, device, gpu, 0).empty() && !ace_memory_error(model, device, gpu, UINT64_MAX / 4).empty(),
-	      ace_memory_error(model, device, gpu, UINT64_MAX / 4));
+	check(ace_memory_error(model, device, gpu, true, 0).empty() && !ace_memory_error(model, device, gpu, true, UINT64_MAX / 4).empty(),
+	      ace_memory_error(model, device, gpu, true, UINT64_MAX / 4));
 
 	// A plan for a score that has begun: its key, tempo and metre.
 	AceJob joins  = job;

@@ -1,7 +1,7 @@
 // See ace_writer.hpp. The plan stage and the close of the score follow
 // lm_run_stages (src/ace/stages.h) for one song, the write loop lm_decode
-// (src/ace/generate.h) for one sequence that can pause and go back: the same evaluations in
-// the same order, so the tokens are the upstream tool's.
+// (src/ace/generate.h) for one sequence that can pause and go back, and the music stage
+// likewise: the same evaluations in the same order, so the tokens are the upstream tool's.
 
 #include "ace_writer.hpp"
 
@@ -80,9 +80,15 @@ void upstream_log(FILE * to, const char * text)
 #include "stages.h"
 #undef fprintf
 
-// What a loaded model takes besides its tensors: its caches and compute buffers.
-// 330 MB with a usual song, and some 90 MB more behind the longest prompt.
-const uint64_t ACE_WORK_BYTES = 448ull << 20;
+// What a loaded model takes besides its tensors: its caches and compute buffers. Writing a
+// score alone 330 MB, up to 420 behind the longest prompt. Taking turns it also reads what
+// YuE2 wrote in one piece: 450 MB behind a score of 1900 tokens, and more behind a longer one. With codes
+// the cache of the longest song alone is 450.
+const uint64_t ACE_WORK_ALONE = 448ull << 20;
+const uint64_t ACE_WORK_TURNS = 1024ull << 20;
+
+// The most codes of another writer's that ACE reads at once.
+const int PLAY_PIECE = 1024;
 
 int code_points(const std::string & s)
 {
@@ -100,6 +106,7 @@ enum WriterState
 	ACE_IDLE,      // no plan yet
 	ACE_WRITING,   // ace_write goes on
 	ACE_ENDED,
+	ACE_PLAYING,   // the music stage: ace_play goes on
 };
 
 // The plan values a job sets, spelled as the plan spells them.
@@ -163,6 +170,10 @@ struct AceWriter
 	bool         has_saved = false;
 	Written      saved;
 	LMCache      saved_cache = {};
+
+	// The music stage: every writer's codes as tokens, and those the model has not read.
+	std::vector<int> codes;
+	std::vector<int> unread;
 
 	std::vector<float>       logits;
 	std::vector<LMCandidate> candidates;
@@ -296,7 +307,7 @@ static ggml_backend_dev_t writer_device(const std::string & device, int gpu)
 	return device == "cpu" ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : vulkan_device(gpu);
 }
 
-std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, uint64_t other)
+std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, bool turns, uint64_t other)
 {
 	std::error_code ec;
 	const uint64_t  size = std::filesystem::file_size(model, ec);
@@ -308,7 +319,7 @@ std::string ace_memory_error(const std::string & model, const std::string & devi
 	size_t                   free  = 0;
 	size_t                   total = 0;
 	ggml_backend_dev_memory(dev, &free, &total);
-	const uint64_t need = size + ACE_WORK_BYTES;
+	const uint64_t need = size + (turns ? ACE_WORK_TURNS : ACE_WORK_ALONE);
 	if (total == 0 || need + other <= free)      // 0: the backend cannot say
 	{
 		return "";
@@ -323,17 +334,17 @@ std::string ace_memory_error(const std::string & model, const std::string & devi
 	return other > 0 ? both : text;
 }
 
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool quiet, std::string & err)
+AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool turns, std::string & err)
 {
 	// The vendored loader exits on a file of another kind, and when memory runs out.
 	err = ace_model_error(model);
-	err = err.empty() ? ace_memory_error(model, device, gpu, 0) : err;
+	err = err.empty() ? ace_memory_error(model, device, gpu, turns, 0) : err;
 	if (!err.empty())
 	{
 		return nullptr;
 	}
 
-	quiet_progress = quiet;
+	quiet_progress = turns;
 	std::unique_ptr<AceWriter> w(new AceWriter());
 	w->device        = ggml_backend_dev_name(writer_device(device, gpu));
 	g_backend_device = w->device.c_str();
@@ -605,6 +616,13 @@ std::string ace_restore(AceWriter & w)
 	return "";
 }
 
+// The plan as the music stage reads it: one ACE wrote takes on what the score states.
+static bool follow_score(const AceWriter & w, const std::string & score, std::string & plan)
+{
+	plan = w.song.plan;
+	return !w.job.plan.empty() || lm_plan_follow_score(w.song.plan, score, w.given, &plan);
+}
+
 std::string ace_finish(AceWriter & w, AceScore & out)
 {
 	if (w.state != ACE_ENDED)
@@ -623,17 +641,16 @@ std::string ace_finish(AceWriter & w, AceScore & out)
 		}
 		out.score += "\n";
 	}
-	out.plan     = lm_plan_body(w.song.plan);
-	out.followed = out.plan;
+	out.plan = lm_plan_body(w.song.plan);
+	std::string followed;
+	LMPlan      fields;
+	if (!follow_score(w, out.score, followed) || !lm_plan_parse(followed, &fields))
+	{
+		return "ACE's plan cannot follow the tempo, key and metre of its score";
+	}
+	out.followed = lm_plan_body(followed);
 	if (w.job.plan.empty())
 	{
-		std::string followed;
-		LMPlan      fields;
-		if (!lm_plan_follow_score(w.song.plan, out.score, w.given, &followed) || !lm_plan_parse(followed, &fields))
-		{
-			return "ACE's plan cannot follow the tempo, key and metre of its score";
-		}
-		out.followed = lm_plan_body(followed);
 		for (const LMPlanField & field : LM_PLAN_FIELDS)
 		{
 			const std::string & before = w.song.fields.*field.value;
@@ -656,6 +673,119 @@ std::string ace_finish(AceWriter & w, AceScore & out)
 		out.departs += (out.departs.empty() ? "" : "; ") + std::string("score_tempo asks for ") + w.given.bpm +
 		               ", the score has " + (bpm.empty() ? "no tempo that can be read" : bpm);
 	}
+	return "";
+}
+
+std::string ace_perform(AceWriter & w, const std::string & score, int limit, int & room)
+{
+	if (w.state == ACE_IDLE)
+	{
+		return "ACE has no plan to play a score by";
+	}
+	if (score.empty() || score.find(LM_ABC_END) != std::string::npos)
+	{
+		return "ACE plays a whole score, without its closing tag";
+	}
+	const double t0 = now_seconds();
+	std::string  user, plan;
+	lm_user_prompt(w.job.caption, w.job.lyrics, &user);
+	if (!follow_score(w, score, plan))
+	{
+		return "ACE's plan cannot follow the tempo, key and metre of the score";
+	}
+	w.state  = ACE_IDLE;
+	w.codes.clear();
+	w.unread = lm_chat_ids(&w.tok, w.tokens, user, true, plan + LM_ABC_START + score + LM_ABC_END + LM_MUSIC_START);
+	w.stats.music_prefix = (int) w.unread.size();
+	room     = std::min(limit, LM_CONTEXT - w.stats.music_prefix);
+	if (room < 1)
+	{
+		room    = 0;
+		w.state = ACE_ENDED;
+		return "";
+	}
+	w.limit = room;
+	forget_graph(w);
+	lm_cache_free(&w.saved_cache);
+	lm_cache_free(&w.cache);
+	w.has_saved = false;
+	if (!lm_cache_alloc(&w.lm, &w.cache, 1, w.stats.music_prefix + room))
+	{
+		return "no memory for ACE's cache";
+	}
+	w.state = ACE_PLAYING;
+	w.stats.music_seconds += now_seconds() - t0;
+	return "";
+}
+
+std::string ace_play(AceWriter & w, std::vector<int32_t> & codes, int until, bool may_end, bool & ended)
+{
+	ended = false;
+	if (w.state != ACE_PLAYING)
+	{
+		return w.state == ACE_ENDED ? "ACE has ended the song" : "ACE has no score to play";
+	}
+	if (codes.size() < w.codes.size() || std::max(codes.size(), (size_t) std::max(until, 0)) > (size_t) w.limit)
+	{
+		return "the codes do not go on from those ACE has, or there are too many";
+	}
+	for (size_t i = 0; i < codes.size(); i++)
+	{
+		const int token = w.tokens.first_code + codes[i];
+		if (codes[i] < 0 || codes[i] >= w.tokens.n_codes || (i < w.codes.size() && token != w.codes[i]))
+		{
+			return "the codes do not go on from those ACE has";
+		}
+		if (i >= w.codes.size())
+		{
+			w.codes.push_back(token);
+			w.unread.push_back(token);
+		}
+	}
+	const double t0 = now_seconds();
+	int          row0, rows;
+	lm_stage_rows(w.tokens, LM_STAGE_MUSIC, &row0, &rows);
+	w.logits.resize((size_t) rows);
+	do
+	{
+		// Empty only when the call before this one drew nothing: the logits are still that one's.
+		// The prefix in one piece, as upstream; a whole song's codes behind it would take 0.8 GB.
+		for (size_t fed = 0; fed < w.unread.size();)
+		{
+			const int left = (int) (w.unread.size() - fed);
+			const int lead = w.stats.music_prefix - w.cache.pos[0];
+			const int n    = std::min(left, lead > 0 ? lead : PLAY_PIECE);
+			if (!lm_eval(&w.lm, &w.cache, w.unread.data() + fed, n, 1, 0, row0, rows, w.logits.data()))
+			{
+				w.state = ACE_IDLE;
+				return "ACE's music stage failed";
+			}
+			fed += (size_t) n;
+		}
+		w.unread.clear();
+		if ((int) w.codes.size() >= until)
+		{
+			break;
+		}
+		if (!may_end)
+		{
+			w.logits[(size_t) (w.tokens.eos - row0)]    = -INFINITY;
+			w.logits[(size_t) (w.tokens.im_end - row0)] = -INFINITY;
+		}
+		lm_distribution(w.logits.data(), w.tokens, LM_STAGE_MUSIC, w.job.sampling[LM_STAGE_MUSIC], w.codes, w.candidates);
+		const int token = lm_draw(w.candidates, w.job.seed + LM_MUSIC_SEED_OFFSET, (int64_t) w.codes.size());
+		if (lm_stage_stops(w.tokens, LM_STAGE_MUSIC, token, ""))
+		{
+			ended   = true;
+			w.state = ACE_ENDED;
+			break;
+		}
+		codes.push_back(token - w.tokens.first_code);
+		w.codes.push_back(token);
+		w.unread.assign(1, token);
+		w.stats.music_tokens++;
+	} while ((int) w.codes.size() < until);
+	w.stats.music_seconds += now_seconds() - t0;
 	return "";
 }
 

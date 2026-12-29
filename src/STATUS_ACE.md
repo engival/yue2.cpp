@@ -1,17 +1,18 @@
 # ACE Music as a score writer: status
 
 SPEC_ACE.md milestone 1: `yue2 ace-score`, ACE writes a plan and a score alone. Milestone 2: `writers`, ACE and
-YuE2 take turns at one score. Milestones 3 and 4 (`semantic`, the blend) are not built.
+YuE2 take turns at one score. Milestone 3: `semantic`, they take turns at the audio codes too. Milestone 4 (the
+blend) is not built.
 
 | file | |
 |---|---|
 | `src/ace/` | acemusic.cpp's language-model headers and yyjson, unmodified (commit and licences in its README) |
-| `src/ace_writer.{hpp,cpp}` | the writer: open, plan, write until a pause, append, save, restore, finish. The only file that sees `src/ace/`; stubs with `-DYUE2_ACE=OFF` |
+| `src/ace_writer.{hpp,cpp}` | the writer: open, plan, write until a pause, append, save, restore, finish; perform, play. The only file that sees `src/ace/`; stubs with `-DYUE2_ACE=OFF` |
 | `src/stage_ace.{hpp,cpp}` | the command |
 | `src/stage_ar.cpp` | the request's `ace` and `writers`, and the turns |
 | `tests/guidance.cpp` | their errors and defaults, whose turn it is, the forced line; no model |
 | `tests/ace_writer.cpp` | `yue2-ace-writer`: the writer through its interface; needs the model, not in smoke-test.sh |
-| `tests/ace_turns.py` | mixed scores against each model alone, bars at the seams; needs both models |
+| `tests/ace_turns.py` | mixed scores and codes against each model alone, bars at the seams; needs both models |
 
 ## How
 
@@ -32,7 +33,7 @@ YuE2 take turns at one score. Milestones 3 and 4 (`semantic`, the blend) are not
 - Upstream installs a ggml log callback when it loads: the caller's is put back.
 - Upstream logs to stderr by `fprintf`, which `ace_writer.cpp` defines as `upstream_log` around the include: in
   `writers` its `[LM]` progress is dropped, errors are not. A missing tensor makes it exit.
-- `ace_memory_error`: file size + 448 MiB (`ACE_WORK_BYTES`) against the device's free memory. Before anything loads,
+- `ace_memory_error`: file size + 448 MiB for `ace-score`, 1024 MiB for `writers` (`ACE_WORK_ALONE`, `ACE_WORK_TURNS`) against the device's free memory. Before anything loads,
   with YuE2's file size on top, and again in `ace_open`. ggml's CPU backend calls all memory free, except on Windows.
 
 ## Same as am-synth
@@ -140,6 +141,81 @@ its metre, and no ACE turn changed `L:`, `M:`, `K:` or the voices. The score hea
 YuE2 names its sections as it likes: of 8 seeds of a song with a `[Bridge]` tag one had a `% bridge` (two of them);
 another song had one in 2 seeds of 4, a third in 3 of 3.
 
+## Taking turns at the codes (`semantic`, milestone 3)
+
+`src/stage_ar.cpp`: `code_turns`, the turns by the score's clock; `section_frame`, where the cursor's trace has a section
+begin; `Runner::ace_play_turn`, one turn of ACE; `Runner::place_turn`, the measured handover; `Runner::code_turn_due`,
+YuE2 to ACE. `ace_perform` starts the writer's music stage, `ace_play` draws.
+
+- **Where.** By the clock the switch came too late every time. ACE's intro, YuE2 from the first verse, switch 35
+  frames before the bar: the verse was sung from frames 190, 174 and 164, the switch was at 199, 199 and 192, so ACE sang
+  the first word. Later in a song the players are 50 to 80 frames ahead of the clock, 250 at worst. So the writer in
+  turn plays to 25 frames past the bar, YuE2's cursor replays the song so far, and `section_frame` takes the first frame
+  whose note lies in the section and in more than half of the 25 after it too. Codes from `lead_frames` (12) before it
+  are dropped. Not found: 250 frames more, up to 750 past the bar, then the clock with a warning. A replay takes about 1.5 s
+  and empties YuE2's slot, which is prefilled again.
+- The clock is used, with a warning, where there is no cursor (`--no-cursor-trace`) or the song is guided (`sections`
+  with `against`): a guided song's branches cannot be moved back.
+- **Random streams.** ACE's draw for a frame has the frame's number, as in upstream, whoever played before it. YuE2's stream
+  makes no draw for ACE's frames; draws for frames of its own that were dropped stay spent.
+- **The slot.** A measured turn has emptied it, so `Runner::play_on` prefills the song so far, also when ACE then plays nothing.
+- **The end token** is not masked for YuE2 while a turn is still to come: if it is drawn, that step is drawn again without
+  it. Masked, it would have changed YuE2's codes before the first handover. ACE's is masked. The first such frame of a turn is `wanted_end_frame`, unless it is cut.
+- ACE reads the song anew (`ace_perform`) when codes it drew were dropped, as its state cannot go back. A turn after
+  YuE2's codes is fed them, 1024 at a time: 3600 in one piece took 0.8 GB for a second. YuE2's part of a score is
+  still read in one piece: 450 MB beside the weights with 1900 tokens, hence the larger reserve without codes too.
+- Out of room (`YUE2_TEST_ACE_FRAMES` lowers it, for tests): YuE2 has the rest, with a warning. An error only when ACE has the whole
+  song and no room at all. `YUE2_TEST_ACE_FAILS` = N: an error from N codes on.
+- A turn placed where the next one's `frame` already is has no codes (`code_turns_skip`), with a warning.
+- `writers.json`, `codes`: `heard_frame` is what decided, `cursor_frame` the same from the finished song's trace. They were
+  0 or 1 frame apart in five of the six handovers below, 6 in the other (164 and 170): the codes behind the cut are others.
+  `plan.json` is written before the trace and lacks it.
+
+### Checked
+
+Arc, AR Q8_0 and ACE BF16 in one process; `cmp` of the files. The renders, the second am-synth song and
+the 3399 and 910 codes are earlier builds'; the last build gave all five rendered songs the same score and codes.
+
+| | songs x seeds | |
+|---|---|---|
+| score and codes all ACE's = am-synth's `--score` and `--tokens` (same ggml) | 2 | same: 5227 and 4569 codes |
+| no `writers`, and `writers` with `score` alone | milestone 2's table | as before |
+| YuE2's codes up to the first handover = without `writers` | 1 x 2 requests | same: 3399 and 910 codes |
+| a turn resumed = the same turn after a fresh prefill fed in the same order (`yue2-ace-writer`) | 1 | same |
+| ... and after everything in one piece | 1 | 200 of 300 codes: see "Known limits" |
+| two songs in one list = on their own | 2 | same codes |
+| `--verify-sampler`; `frame`; `lead_frames` 0; `sections` beside; `--no-cursor-trace`; ACE plays all of YuE2's score | 1 each | as documented |
+| `--max-semantic` before a turn and in it; no room for ACE before it and in it | 1 each | a warning, the song goes on |
+| no room at a turn the cursor has placed, `--greedy`: YuE2's codes = after `semantic_keep` of the ones before | 1 | same |
+| the cursor finds nothing (the token limit comes 9 frames after the section begins) | 1 | the clock, a warning |
+| `sections` with `against`, its branches live before ACE's turn and after it | 1 each | the clock, a warning |
+| `--live-cursor`, also with a measured turn | 1 each | same codes |
+| an error in ACE's turn at the codes, two songs in the list | 1 | stops; with `--continue-on-error` ACE is loaded anew and the second song = on its own |
+
+The handover, whole renders. Clock: the section's bar by the score. Heard: the finished song's trace. Level: the second before
+and after, and the 95 % range of all steps between neighbouring seconds of that song.
+
+| | clock | heard | made | level, dB | step | 95 % |
+|---|---|---|---|---|---|---|
+| song A, seed 1, ACE to YuE2 at verse 1 | 234 | 190 | 178 | -23.2, -19.7 | +3.5 | 4.0 |
+| song A, seed 2 | 227 | 174 | 162 | -20.6, -23.1 | -2.4 | 5.4 |
+| song B, seed 1 | 234 | 174 | 162 | -16.6, -27.5 | **-10.9** | 4.4 |
+| song B, seed 2 | 227 | 170 | 152 | -28.1, -26.1 | +2.0 | 7.3 |
+| song C, seed 1, YuE2 to ACE at the bridge | 3713 | 3637 | 3626 | -19.7, -17.7 | +2.0 | 4.9 |
+| song C, ACE to YuE2 at chorus 3 | 4538 | 4456 | 4444 | -15.7, -12.5 | +3.2 | 4.9 |
+
+- Song B, seed 1: the score's intro ends in half a bar of rest, and the last chord rings out over it to -38 dB before YuE2 comes
+  in. No gap in any of the ten seconds round the seams but one window of 50 ms at -51 dB, 4.5 s behind one, between two lines.
+- Song C: ACE plays the bridge more quietly than YuE2 does. With YuE2's codes for the whole of the same score the bridge ends at
+  -12 dB and the step into the chorus is +1.9. An earlier take, ACE fed the song so far in one piece, had other codes in the
+  bridge and a step of +5.7, over that song's 95 % (4.7).
+- By ASR every lyric line outside parentheses is sung in the five songs, some words misheard. Not recognised: a
+  backing line in parentheses in both seeds of song B, and song C's opening one, sung as "ah" with YuE2 alone too.
+
+Memory on the card, song C: 3.7 GiB with YuE2 alone, 7.7 with both models through the semantic phase, 3.7 again after ACE's
+last turn; at most 7.8. The four intro songs: at most 7.6 to 7.9. ACE draws about 100 codes/s, YuE2 the same. Song C took 124 s for 219 s
+of music, 54 of them for the codes; ACE's turn (reading 7000 tokens, 818 codes, two replays) 12 s. An intro turn takes 3.6 s.
+
 ### Known limits
 
 - The vendored loader calls `exit(1)` on a missing tensor or a failed allocation. Only the architecture
@@ -150,7 +226,7 @@ another song had one in 2 seeds of 4, a third in 3 of 3.
   a plan of 36 tokens. am-synth writes the same plan and score with `bpm` 97.5; at 97, at 120 and without `bpm`
   it writes a caption, and so does `ace-score`. Left as it is.
 - Text fed in one piece, or a history prefilled afresh, is not bit-equal to the same tokens written one by one:
-  logits off by up to 0.047 and 0.068 on two songs (Arc). For milestone 3.
+  logits off by up to 0.047 and 0.068 on two songs (Arc).
 - **ACE does not obey its plan**, hence the forced lines: with D minor in the plan it wrote `K:D`, 97.5 bpm became
   `Q:1/4=96`, and a plan of 128 bpm in 4/4 got a score in 2/4 at 64. `ace-score` only warns.
 
@@ -170,6 +246,10 @@ another song had one in 2 seeds of 4, a third in 3 of 3.
   can differ from it. Without them the two are the same.
 - `writers` is refused beside `handover` too: its legs reuse one take's score.
 - An unreadable `ace.plan` is a request error; one that differs from the score YuE2 opened is a warning.
+
+- `"semantic"` turns are placed by the cursor and not by the score's clock less `lead_frames` (above). `lead_frames` is a key of
+  the entry, and counts from the place the cursor found.
+- YuE2's end token is drawn again, not barred (above).
 
 ## Other checks
 
