@@ -130,7 +130,9 @@ int main(int argc, char ** argv)
 	}
 	if (cmd == "ar")
 	{
-		return run_ar(parse_ar_args("yue2 ar", sub, rest), nullptr);
+		ArParams p = parse_ar_args("yue2 ar", sub, rest);
+		p.ace_model = ace_model_path(p.ace_model);
+		return run_ar(p, nullptr);
 	}
 	if (cmd == "ace-score")
 	{

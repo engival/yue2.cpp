@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <string>
@@ -56,7 +57,32 @@
 namespace
 {
 
+// Upstream reports to stderr. Its progress, "[LM] Graph: ...", is dropped while
+// `quiet_progress` is set, what went wrong is not.
+bool quiet_progress = false;
+
+template <typename... Args>
+void upstream_log(FILE * to, const char * format, Args... args)
+{
+	if (quiet_progress && strncmp(format, "[LM] ", 5) == 0 && strstr(format, "FATAL") == nullptr &&
+	    strstr(format, "exceeds") == nullptr)
+	{
+		return;
+	}
+	fprintf(to, format, args...);
+}
+void upstream_log(FILE * to, const char * text)
+{
+	fputs(text, to);
+}
+
+#define fprintf upstream_log
 #include "stages.h"
+#undef fprintf
+
+// What a loaded model takes besides its tensors: its caches and compute buffers.
+// 330 MB with a usual song, and some 90 MB more behind the longest prompt.
+const uint64_t ACE_WORK_BYTES = 448ull << 20;
 
 int code_points(const std::string & s)
 {
@@ -80,13 +106,17 @@ enum WriterState
 LMPlan given_values(const AceJob & job)
 {
 	LMPlan given;
-	if (!job.key.empty())
+	if (!job.opening.empty())
 	{
+		lm_score_metas(job.opening, &given.bpm, &given.keyscale, &given.timesignature);
+	} else if (!job.key.empty()) {
 		// "Gm" is "G minor"
-		std::string bpm, timesignature;
-		lm_score_metas("K:" + job.key + "\n", &bpm, &given.keyscale, &timesignature);
+		lm_score_metas("K:" + job.key + "\n", &given.bpm, &given.keyscale, &given.timesignature);
 	}
-	given.bpm      = job.tempo > 0 ? text_float((float) job.tempo) : "";
+	if (job.opening.empty() && job.tempo > 0)
+	{
+		given.bpm = text_float((float) job.tempo);
+	}
 	given.language = job.language.empty() ? "" : lm_plan_text("language", job.language);
 	return given;
 }
@@ -125,6 +155,7 @@ struct AceWriter
 	struct Written
 	{
 		std::vector<int> queue;   // not read by the model yet
+		bool             drawn = false;   // the queue is the token drawn last, and nothing else
 		std::vector<int> ids;
 		std::string      text;
 	};
@@ -197,6 +228,14 @@ std::string ace_check(const AceJob & job)
 	{
 		return "ACE's \"plan\" must be YAML fields, one per line, with a \"duration\" in seconds";
 	}
+	if (fields.language != job.language && !job.language.empty())
+	{
+		return plan_conflict("language", fields.language, "\"language\"", job.language);
+	}
+	if (!job.opening.empty())
+	{
+		return "";
+	}
 	const LMPlan given = given_values(job);
 	if (!given.keyscale.empty() && fields.keyscale != given.keyscale)
 	{
@@ -207,33 +246,96 @@ std::string ace_check(const AceJob & job)
 	{
 		return plan_conflict("bpm", fields.bpm, "\"score_tempo\"", given.bpm);
 	}
-	if (fields.language != job.language && !job.language.empty())
-	{
-		return plan_conflict("language", fields.language, "\"language\"", job.language);
-	}
 	return "";
 }
 
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, std::string & err)
+std::string ace_plan_departs(const AceJob & job)
 {
-	// The vendored loader exits on a file of another kind.
+	LMPlan fields;
+	if (job.plan.empty() || job.opening.empty() || !lm_plan_parse(lm_plan_wrap(job.plan), &fields))
+	{
+		return "";
+	}
+	const LMPlan stated = given_values(job);
+	std::string  out;
+	for (const LMPlanField & field : LM_PLAN_FIELDS)
+	{
+		const std::string & plan  = fields.*field.value;
+		const std::string & score = stated.*field.value;
+		if (score.empty() || plan == score || field.value == &LMPlan::language ||
+		    (field.value == &LMPlan::bpm && same_tempo(plan, score)))
+		{
+			continue;
+		}
+		out += (out.empty() ? "" : ", ") + std::string(field.key) + " \"" + plan + "\" and the score \"" + score + "\"";
+	}
+	return out;
+}
+
+std::string ace_model_error(const std::string & model)
+{
+	if (!std::filesystem::exists(model))
+	{
+		return model + " is missing: run `hf download Serveurperso/ACE-Music-V1-Flash-GGUF " + ACE_MODEL_FILE +
+		       "` and name the file, or link it there";
+	}
 	gguf_init_params params = { true, nullptr };
 	gguf_context *   header = gguf_init_from_file(model.c_str(), params);
 	if (header == nullptr)
 	{
-		err = "cannot read " + model;
-		return nullptr;
+		return "cannot read " + model;
 	}
 	const std::string arch = kv_str(header, "general.architecture");
 	gguf_free(header);
-	if (arch != "acemusic-lm")
+	return arch == "acemusic-lm" ? "" :
+		model + " is not ACE Music's language model (architecture \"" + arch + "\", wanted \"acemusic-lm\")";
+}
+
+static ggml_backend_dev_t writer_device(const std::string & device, int gpu)
+{
+	return device == "cpu" ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : vulkan_device(gpu);
+}
+
+std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, uint64_t other)
+{
+	std::error_code ec;
+	const uint64_t  size = std::filesystem::file_size(model, ec);
+	if (ec)
 	{
-		err = model + " is not ACE Music's language model (architecture \"" + arch + "\", wanted \"acemusic-lm\")";
+		return "cannot read " + model;
+	}
+	const ggml_backend_dev_t dev   = writer_device(device, gpu);
+	size_t                   free  = 0;
+	size_t                   total = 0;
+	ggml_backend_dev_memory(dev, &free, &total);
+	const uint64_t need = size + ACE_WORK_BYTES;
+	if (total == 0 || need + other <= free)      // 0: the backend cannot say
+	{
+		return "";
+	}
+	const double GIB = 1 << 30;
+	char         text[200];
+	snprintf(text, sizeof(text), "ACE's model needs %.2f GiB of memory beside the %.2f GiB for YuE2's, and %s has %.2f GiB free",
+	         need / GIB, other / GIB, ggml_backend_dev_name(dev), free / GIB);
+	const std::string both = text;
+	snprintf(text, sizeof(text), "ACE's model needs %.2f GiB of memory, and %s has %.2f GiB free",
+	         need / GIB, ggml_backend_dev_name(dev), free / GIB);
+	return other > 0 ? both : text;
+}
+
+AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool quiet, std::string & err)
+{
+	// The vendored loader exits on a file of another kind, and when memory runs out.
+	err = ace_model_error(model);
+	err = err.empty() ? ace_memory_error(model, device, gpu, 0) : err;
+	if (!err.empty())
+	{
 		return nullptr;
 	}
 
+	quiet_progress = quiet;
 	std::unique_ptr<AceWriter> w(new AceWriter());
-	w->device        = device == "cpu" ? "CPU" : ggml_backend_dev_name(vulkan_device(gpu));
+	w->device        = ggml_backend_dev_name(writer_device(device, gpu));
 	g_backend_device = w->device.c_str();
 
 	// backend_load installs a log callback of its own: put the caller's back.
@@ -357,6 +459,7 @@ std::string ace_plan(AceWriter & w, const AceJob & job)
 	w.now       = AceWriter::Written();
 	w.now.queue = lm_chat_ids(&w.tok, w.tokens, user, true, w.song.plan + LM_ABC_START);
 	w.limit     = std::min(LM_ABC_LIMIT, LM_CONTEXT - (int) w.now.queue.size());
+	w.limit     = job.limit > 0 ? std::min(w.limit, job.limit) : w.limit;
 	w.stats.score_prefix = (int) w.now.queue.size();
 	if (w.limit < 1)
 	{
@@ -396,6 +499,7 @@ std::string ace_write(AceWriter & w, const std::function<bool(const std::string 
 		now.ids.push_back(token);
 		now.text += bpe_decode(&w.tok, { token });
 		now.queue.assign(1, token);
+		now.drawn = true;
 
 		writing = false;
 		if (lm_stage_stops(w.tokens, LM_STAGE_ABC, token, now.text))
@@ -413,6 +517,11 @@ std::string ace_write(AceWriter & w, const std::function<bool(const std::string 
 	}
 	w.stats.score_seconds += now_seconds() - t0;
 	return "";
+}
+
+int ace_room(const AceWriter & w, const std::string & text)
+{
+	return w.state != ACE_WRITING ? 0 : w.limit - (int) (w.now.ids.size() + bpe_encode(&w.tok, text).size());
 }
 
 std::string ace_append(AceWriter & w, const std::string & text)
@@ -439,9 +548,31 @@ std::string ace_append(AceWriter & w, const std::string & text)
 	{
 		return "the text leaves ACE no room to go on";
 	}
+	w.now.drawn = false;
 	w.now.queue.insert(w.now.queue.end(), ids.begin(), ids.end());
 	w.now.ids.insert(w.now.ids.end(), ids.begin(), ids.end());
 	w.now.text += text;
+	return "";
+}
+
+std::string ace_retake(AceWriter & w, const std::string & text)
+{
+	AceWriter::Written & now = w.now;
+	if (w.state != ACE_WRITING || !now.drawn)
+	{
+		return "ACE has no token that could be taken back";
+	}
+	const std::vector<int> ids = bpe_encode(&w.tok, text);
+	if (ids.empty() || text.find(LM_ABC_END) != std::string::npos || now.ids.size() + ids.size() > (size_t) w.limit)
+	{
+		return "no text that could stand in ACE's score, or no room for it";
+	}
+	now.text.resize(now.text.size() - bpe_decode(&w.tok, now.queue).size());
+	now.ids.pop_back();
+	now.ids.insert(now.ids.end(), ids.begin(), ids.end());
+	now.text += text;
+	now.queue = ids;
+	now.drawn = false;
 	return "";
 }
 
@@ -526,6 +657,16 @@ std::string ace_finish(AceWriter & w, AceScore & out)
 		               ", the score has " + (bpm.empty() ? "no tempo that can be read" : bpm);
 	}
 	return "";
+}
+
+std::string ace_text(const AceWriter & w)
+{
+	return w.now.text.substr(0, w.now.text.find(LM_ABC_END));
+}
+
+std::string ace_plan_read(const AceWriter & w)
+{
+	return lm_plan_body(w.song.plan);
 }
 
 AceStats ace_stats(const AceWriter & w)

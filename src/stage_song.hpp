@@ -20,6 +20,7 @@ struct SongParams
 	std::string ar_model;
 	std::string nar_model;
 	std::string vae_model;
+	std::string ace_model;           // --ace, for a request with "writers" (SPEC_ACE.md)
 	std::string noise_path;
 	std::string device   = "vulkan";
 	int         gpu      = 0;
@@ -49,6 +50,7 @@ struct BatchParams
 	std::string ar_model;
 	std::string nar_model;
 	std::string vae_model;
+	std::string ace_model;           // --ace, for a request with "writers" (SPEC_ACE.md)
 	std::string device   = "vulkan";
 	int         gpu      = 0;
 	int         steps    = 16;

@@ -15,8 +15,6 @@
 namespace
 {
 
-const char * const ACE_MODEL_FILE = "ACE-Music-V1-Flash-lm-BF16.gguf";
-
 void usage(const char * argv0)
 {
 	fprintf(stderr,
@@ -42,6 +40,11 @@ void quiet_log(enum ggml_log_level level, const char * text, void * /*user*/)
 }
 
 } // namespace
+
+std::string ace_model_path(const std::string & given)
+{
+	return !given.empty() ? given : (std::filesystem::path(gguf_home_dir()) / ACE_MODEL_FILE).string();
+}
 
 AceScoreParams parse_ace_score_args(const char * argv0, int argc, char ** argv)
 {
@@ -102,21 +105,11 @@ int run_ace_score(const AceScoreParams & p)
 	{
 		die("%s", err.c_str());
 	}
-	const std::string model = !p.model.empty() ? p.model :
-		(std::filesystem::path(gguf_home_dir()) / ACE_MODEL_FILE).string();
-	if (!std::filesystem::exists(model))
-	{
-		if (!p.model.empty())
-		{
-			die("-m %s: no such file", model.c_str());
-		}
-		die("%s is missing: run `hf download Serveurperso/ACE-Music-V1-Flash-GGUF %s` and pass the file with -m, "
-		    "or link it there", model.c_str(), ACE_MODEL_FILE);
-	}
+	const std::string model = ace_model_path(p.model);
 
 	ggml_log_set(quiet_log, nullptr);
 	const double t0 = now_seconds();
-	AceWriter *  w  = ace_open(model, p.device, p.gpu, err);
+	AceWriter *  w  = ace_open(model, p.device, p.gpu, false, err);
 	if (w == nullptr)
 	{
 		die("%s", err.c_str());

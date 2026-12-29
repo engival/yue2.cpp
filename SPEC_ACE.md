@@ -44,15 +44,22 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   `section` out: it holds from the start of the score, header included. Without
   such an entry YuE2 starts. `section` / `nth` (default 1) as in `sections`; order
   in the array = order in the song.
+- `"section": "*"` is the next section after the entry before, whatever it is called:
+  "ACE writes only the bridge" is `bridge` to ACE, `*` to YuE2. It has no `nth`. It
+  waits for the entry before it, and is passed over when a later entry's section comes first.
+- A section that does not come does not hold up the named entries behind it (in
+  `sections` it does): the entries say who writes a section.
 - `score`, `semantic`: `"yue2"` or `"ace"`. A missing one: `score` keeps the
   previous entry's writer, `semantic` is `"yue2"`. At least one must be given.
 - `ace` is optional. `caption` defaults to `style`, `lyrics` to `lyrics`, `seed`
   to `seed`. ACE's lyrics may carry arrangement notes in the section tags
   (`[Chorus - Full Orchestra]`), YuE2's may not, hence two fields. `plan`: a
   ready plan. `rewrite_caption` (default true): false makes the plan carry the
-  caption as written. `score_sampling`: temperature, top_k, top_p.
-- Unknown keys, and `writers` beside `abc`, `cfg_score`, `cot` other than `full`,
-  `--draft`: request errors, before anything loads, until a milestone lifts them.
+  caption as written. `score_sampling`: temperature, top_k, top_p. `language`: of the
+  vocals, a code like `en`, forced in the plan; without it ACE's plan chooses.
+- Unknown keys, and `writers` beside `abc`, `abc_template`, `cfg_score`, `cot` other than
+  `full`, `handover` (its legs share one take's score), `--draft`: request errors, before
+  anything loads, until a milestone lifts them.
 
 ## 3. Turn-taking on the score
 
@@ -64,7 +71,13 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
 - Hand over at line ends only. The text written since the incoming model's last
   turn is tokenized by it and fed.
 - Either model ending the score ends it. An entry whose section never came is a
-  warning on stderr and in `result.json`, not an error.
+  warning on stderr and `"reached": false` in `writers.json`, not an error; a `*` that
+  was passed over is only noted there.
+- Two limits: the score's token cap, in YuE2's tokens whoever writes, and ACE's own
+  budget (8192 of its tokens, the whole score counted). Where ACE's part has to be cut,
+  it ends after the last line that leaves both voices equally many bars. At the cap that
+  ends the score, truncated. At ACE's budget YuE2 goes on, and has the rest of the song:
+  ACE has read lines that are gone. A turn without room for a few bars is not begun.
 - **ACE does not obey its plan** (milestone 1: D minor in the plan, `K:D` in the
   score). `score_key` / `score_tempo` with ACE opening go into its plan and are also
   forced: its header is cut at the `K:` / `Q:` line, as YuE2's is, and the asked value
@@ -78,8 +91,9 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
 - A model's own token history is kept as it wrote it. Only the other model's lines are
   tokenized anew.
 - One song at a time: `writers` in a batch of several lanes is an error until needed.
-- ACE's load failures call `exit(1)` in vendored code: the file's tensors are checked
-  against what the loader wants before it runs, or the limit is stated in README.
+- ACE's load failures call `exit(1)` in vendored code. The file's architecture and the
+  device's free memory are looked at before it runs; a damaged file is a stated limit.
+- Any other error in ACE's turn fails its song, as a rejected request does.
 - Bar repairs, runaway stop and header checks apply to YuE2's lines as today. A
   score with no sung note is reported: ACE then speaks the words.
 - `score.abc` is one plain score. `result.json` gets a `writers` block: who wrote

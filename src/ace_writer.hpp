@@ -33,8 +33,12 @@ struct AceJob
 	std::string language;                 // of the vocals, a code like "en"; "" = the plan's choice
 	std::string key;                      // as a K: line has it ("Gm"), "" = the plan's choice
 	double      tempo = 0;                // quarter notes per minute, 0 = the plan's choice
+	std::string opening;                  // a score another writer has begun: the plan gets its key, tempo
+	                                      // and metre, over the two above. ace_append still has to add it
 	uint64_t    seed  = 0;
 	AceSampling score;
+	int         limit = 0;                // most tokens of the score, every writer's; 0 = all the model has
+	                                      // room for. For the tests: a score seldom gets there
 };
 
 enum AceStop
@@ -66,6 +70,9 @@ struct AceScore
 
 struct AceWriter;
 
+// The file ACE's language model is looked for under when none is named.
+const char * const ACE_MODEL_FILE = "ACE-Music-V1-Flash-lm-BF16.gguf";
+
 #ifdef YUE2_HAVE_ACE
 
 constexpr bool ace_built = true;
@@ -73,9 +80,21 @@ constexpr bool ace_built = true;
 // What is wrong with a job, without a model: "" or the error.
 std::string ace_check(const AceJob & job);
 
+// Where a job's own `plan` is not in the key, tempo or metre of its `opening`, "" =
+// nowhere. Not an error: nobody knew the score when the plan was given.
+std::string ace_plan_departs(const AceJob & job);
+
+// Why a file cannot be ACE's language model, from its header alone; "" = it can.
+std::string ace_model_error(const std::string & model);
+
+// Whether the device has the free memory for a model, before anything is loaded:
+// "" or the error, with both numbers. `other` = bytes something else is about to take.
+std::string ace_memory_error(const std::string & model, const std::string & device, int gpu, uint64_t other);
+
 // Loads the model. nullptr with `err` set when the file is not one, or when the
-// device is not to be had.
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, std::string & err);
+// device is not to be had or has too little memory. `quiet`: no progress on stderr
+// from then on.
+AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool quiet, std::string & err);
 void ace_close(AceWriter * w);
 
 // Everything below returns "" or the error, and an error for a call that has no
@@ -91,9 +110,16 @@ std::string ace_plan(AceWriter & w, const AceJob & job);
 // The first call prefills.
 std::string ace_write(AceWriter & w, const std::function<bool(const std::string & score)> & pause, AceStop & why);
 
+// How many tokens ACE could still write behind `text`, were that appended.
+int ace_room(const AceWriter & w, const std::string & text);
+
 // Whole lines of another writer, as if ACE had written them: before the first
 // ace_write, or after a pause at a line end.
 std::string ace_append(AceWriter & w, const std::string & text);
+
+// Right after a pause: the token that brought it is taken back, and `text`, whole
+// lines or not, stands in its place. Another writer's text, as in ace_append.
+std::string ace_retake(AceWriter & w, const std::string & text);
 
 // Copies the state of a score that has not ended (one state is kept, the last),
 // and goes back to it, also from the end, as often as wanted. The first
@@ -104,6 +130,11 @@ std::string ace_restore(AceWriter & w);
 // After ACE_CLOSED or ACE_BUDGET.
 std::string ace_finish(AceWriter & w, AceScore & out);
 
+// At any point of a song: the score so far without its closing tag, all writers'
+// lines, and the plan ACE read.
+std::string ace_text(const AceWriter & w);
+std::string ace_plan_read(const AceWriter & w);
+
 AceStats ace_stats(const AceWriter & w);
 
 #else
@@ -111,7 +142,10 @@ AceStats ace_stats(const AceWriter & w);
 constexpr bool ace_built = false;
 
 inline std::string ace_check(const AceJob &) { return "built without ACE Music support (-DYUE2_ACE=ON)"; }
-inline AceWriter * ace_open(const std::string &, const std::string &, int, std::string & err)
+inline std::string ace_plan_departs(const AceJob &) { return ""; }
+inline std::string ace_model_error(const std::string &) { return ace_check(AceJob()); }
+inline std::string ace_memory_error(const std::string &, const std::string &, int, uint64_t) { return ace_check(AceJob()); }
+inline AceWriter * ace_open(const std::string &, const std::string &, int, bool, std::string & err)
 {
 	err = ace_check(AceJob());
 	return nullptr;
@@ -122,10 +156,14 @@ inline std::string ace_write(AceWriter &, const std::function<bool(const std::st
 {
 	return ace_check(AceJob());
 }
+inline int ace_room(const AceWriter &, const std::string &) { return 0; }
 inline std::string ace_append(AceWriter &, const std::string &) { return ace_check(AceJob()); }
+inline std::string ace_retake(AceWriter &, const std::string &) { return ace_check(AceJob()); }
 inline std::string ace_save(AceWriter &) { return ace_check(AceJob()); }
 inline std::string ace_restore(AceWriter &) { return ace_check(AceJob()); }
 inline std::string ace_finish(AceWriter &, AceScore &) { return ace_check(AceJob()); }
+inline std::string ace_text(const AceWriter &) { return ""; }
+inline std::string ace_plan_read(const AceWriter &) { return ""; }
 inline AceStats ace_stats(const AceWriter &) { return AceStats(); }
 
 #endif

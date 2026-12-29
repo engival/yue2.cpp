@@ -1,6 +1,7 @@
 // yue2-ace-writer: a model test of src/ace_writer.hpp through its interface alone.
-// Pausing at every section line, saving and going back, adding text, a song started
-// over in the middle, and every call at a point where it has no place.
+// Pausing at every section line, saving and going back, adding text, taking a token
+// back, a small limit, a plan for a score that has begun, a song started over in the
+// middle, and every call at a point where it has no place.
 //
 //	build_ace/yue2-ace-writer -m ACE-Music-V1-Flash-lm-BF16.gguf [--gpu N | --cpu]
 //
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -97,7 +99,7 @@ int main(int argc, char ** argv)
 	job.seed    = 1;
 
 	std::string err;
-	AceWriter * w = ace_open(model, device, gpu, err);
+	AceWriter * w = ace_open(model, device, gpu, true, err);
 	if (w == nullptr)
 	{
 		die("%s", err.c_str());
@@ -189,6 +191,50 @@ int main(int argc, char ** argv)
 	check(why == ACE_PAUSED && whole.score.compare(0, text.size(), text) == 0, "started over after one token");
 	write(*w, false, text);
 	check(finished(*w) == whole.score, "and written on: the same score");
+
+	// The token of a pause taken back, and another text in its place.
+	must(ace_plan(*w, job));
+	check(!ace_retake(*w, "X").empty(), "ace_retake before ace_write is an error");
+	must(ace_write(*w, [&](const std::string & s) { text = s; return s.find("\nK") != std::string::npos; }, why));
+	const int had = ace_stats(*w).score_tokens;
+	check(ace_retake(*w, "\nK:F#m\n").empty(), "ace_retake after a pause");
+	check(!ace_retake(*w, "\nK:F#m\n").empty(), "and only once");
+	const std::string forced = ace_text(*w);
+	const size_t      kept   = forced.size() - std::min(forced.size(), strlen("\nK:F#m\n"));
+	check(kept > 0 && forced.substr(kept) == "\nK:F#m\n" && text.compare(0, kept, forced, 0, kept) == 0 &&
+	      ace_stats(*w).score_tokens > had, "the text stands in the token's place");
+	write(*w, false, text);
+	check(text.compare(0, forced.size(), forced) == 0 && text.size() > forced.size(), "and ACE goes on behind it");
+
+	// A small limit: it ends the score, and text that leaves no room is refused before.
+	AceJob small  = job;
+	small.limit   = 60;
+	must(ace_plan(*w, small));
+	const int room = ace_room(*w, "");
+	check(room == 60 && ace_room(*w, cuts[0]) < room, "ace_room with a limit of 60: " + std::to_string(room) + ", behind an opening " +
+	      std::to_string(ace_room(*w, cuts[0])));
+	check(ace_room(*w, cuts[2]) <= 0 && !ace_append(*w, cuts[2]).empty(), "text over the limit is an error");
+	check(write(*w, false, text) == ACE_BUDGET && ace_stats(*w).score_tokens == 60 &&
+	      whole.score.compare(0, ace_text(*w).size(), ace_text(*w)) == 0, "and the score ends there, the same so far");
+
+	// Memory: nothing fits beside something that takes all there is.
+	check(ace_memory_error(model, device, gpu, 0).empty() && !ace_memory_error(model, device, gpu, UINT64_MAX / 4).empty(),
+	      ace_memory_error(model, device, gpu, UINT64_MAX / 4));
+
+	// A plan for a score that has begun: its key, tempo and metre.
+	AceJob joins  = job;
+	joins.plan    = "";
+	joins.opening = "X:1\nT:\nM:3/4\nL:1/16\nQ:1/4=91\nK:F#m\n% intro\n";
+	must(ace_plan(*w, joins));
+	const std::string plan = ace_plan_read(*w);
+	check(plan.find("bpm: 91\n") != std::string::npos && plan.find("F# minor") != std::string::npos &&
+	      plan.find("timesignature: ") != std::string::npos, "the plan has the opening's key and tempo");
+	printf("%s\n", plan.c_str());
+	joins.plan = plan;
+	check(ace_plan_departs(joins).empty(), "and does not depart from it: " + ace_plan_departs(joins));
+	joins.plan = whole.plan;
+	check(!ace_plan_departs(joins).empty() && ace_check(joins).empty(), "another plan does, which is no error: " +
+	      ace_plan_departs(joins));
 
 	// A plan that disagrees with the job is refused.
 	job.tempo = 299;

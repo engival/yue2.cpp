@@ -16,5 +16,8 @@ struct AceScoreParams
 	uint64_t    seed     = 0;
 };
 
+// ACE's GGUF: the one the command line names, else ACE_MODEL_FILE beside the binary.
+std::string ace_model_path(const std::string & given);
+
 AceScoreParams parse_ace_score_args(const char * argv0, int argc, char ** argv);
 int run_ace_score(const AceScoreParams & p);

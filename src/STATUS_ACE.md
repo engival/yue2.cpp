@@ -1,16 +1,17 @@
 # ACE Music as a score writer: status
 
-SPEC_ACE.md milestone 1: `yue2 ace-score`, ACE writes a plan and a score alone. Milestones 2-4
-(`writers`, `semantic`, the blend) are not built.
+SPEC_ACE.md milestone 1: `yue2 ace-score`, ACE writes a plan and a score alone. Milestone 2: `writers`, ACE and
+YuE2 take turns at one score. Milestones 3 and 4 (`semantic`, the blend) are not built.
 
 | file | |
 |---|---|
 | `src/ace/` | acemusic.cpp's language-model headers and yyjson, unmodified (commit and licences in its README) |
 | `src/ace_writer.{hpp,cpp}` | the writer: open, plan, write until a pause, append, save, restore, finish. The only file that sees `src/ace/`; stubs with `-DYUE2_ACE=OFF` |
 | `src/stage_ace.{hpp,cpp}` | the command |
-| `src/stage_ar.cpp` | the request's `ace` object: `parse_ace`, `ace_job`, `load_ace_job` |
-| `tests/guidance.cpp` | its errors and defaults, no model |
+| `src/stage_ar.cpp` | the request's `ace` and `writers`, and the turns |
+| `tests/guidance.cpp` | their errors and defaults, whose turn it is, the forced line; no model |
 | `tests/ace_writer.cpp` | `yue2-ace-writer`: the writer through its interface; needs the model, not in smoke-test.sh |
+| `tests/ace_turns.py` | mixed scores against each model alone, bars at the seams; needs both models |
 
 ## How
 
@@ -29,7 +30,10 @@ SPEC_ACE.md milestone 1: `yue2 ace-score`, ACE writes a plan and a score alone. 
 - The vendored headers sit in an anonymous namespace, after every header they include. They are
   on a system include path, so `YUE2_WARN_FLAGS` does not apply to them.
 - Upstream installs a ggml log callback when it loads: the caller's is put back.
-- Upstream logs to stderr (`[LM] ...`), a missing tensor makes it exit.
+- Upstream logs to stderr by `fprintf`, which `ace_writer.cpp` defines as `upstream_log` around the include: in
+  `writers` its `[LM]` progress is dropped, errors are not. A missing tensor makes it exit.
+- `ace_memory_error`: file size + 448 MiB (`ACE_WORK_BYTES`) against the device's free memory. Before anything loads,
+  with YuE2's file size on top, and again in `ace_open`. ggml's CPU backend calls all memory free, except on Windows.
 
 ## Same as am-synth
 
@@ -73,29 +77,82 @@ build_ace/yue2-ace-writer -m LM.gguf --gpu 1
 Passes on the Arc (80 s): the same score when paused at each of 6 section lines, after `ace_save`, twice after
 `ace_restore`, after starting over in the middle, and with its own plan given back; calls in the wrong
 state are errors. ACE's own lines given to `ace_append`, a section in the middle or the opening, were
-followed by the same rest here, which the test reports and does not require.
+followed by the same rest here, which the test reports and does not require. Nor does it test that a token
+taken back and drawn again is the same: `ace_retake` always puts text there.
 
 It caught a copy of half the state: upstream's `LMCache::views` are wrong for a cache of a single set
 (only the first key/value head), so `ace_save` copies the slots' own tensors.
 
-## For milestone 2
+## Taking turns at the score (`writers`, milestone 2)
 
-- No token of the vocabulary goes on past a line end (200 hold one), but some hold several: a pause
-  after a section line may already have blank lines behind it.
-- Text fed in one piece, or a history prefilled afresh, is not bit-equal to the same tokens written one
-  by one: logits off by up to 0.047 and 0.068 on two songs (Arc). The rest of those scores came out the same,
-  which is no guarantee: milestone 3's bar ("codes equal those of a fresh prefill") may need the same
-  feeding order.
-- **ACE does not obey its plan.** With D minor in the plan it wrote `K:D`; 97.5 bpm became `Q:1/4=96`.
-  A plan of 128 bpm in 4/4 got a score in 2/4 at 64 with another seed; that plan was a followed one, its
-  tempo and metre edited after the score they came from. `score_key` / `score_tempo` with ACE opening need
-  more than the plan (SPEC_ACE §3): a cut and a forced header line, as for YuE2.
+`src/stage_ar.cpp`: `parse_writers`; `writers_start` / `writers_read`, whose turn it is, read off the score's
+text alone; `forced_line`, the forced `K:` / `Q:` line for either writer; `Runner::ace_turn`, one turn of ACE;
+`Runner::ace_done`, ACE freed and the warnings. `score_done` is the end of the score phase, whoever
+ended it.
 
-Known limits for running inside `yue2 song`:
+- YuE2 keeps its sampler, its random stream and its token history. After an ACE turn the slot is fed the section
+  line's last token and ACE's lines in one prefill, and YuE2 draws on.
+- ACE holds the whole score as text: `ace_append` gives it what YuE2 wrote since. A forced header
+  line replaces the token just drawn (`ace_retake`), as `header_token` does it for YuE2: that token has not been
+  read yet, so nothing has to be rewound.
+- No token of either vocabulary goes on past a line end (YuE2's: 2178 hold one), so a handover never cuts a
+  token. Blank lines behind the section line belong to the writer that wrote it.
+- ACE's model is loaded at its first turn, not with the request: a score without the section never loads it.
+  Its file is looked at (header only) before YuE2's loads.
+- `ace_done` runs before the semantic prefill. A whole `yue2 song` on the Arc (219 s of music, 117 s):
+  3.7 GiB in use with YuE2 alone, 7.55 with both, 3.7 again 1 s after the score's end; the later stages peak at 7.1.
+  The turn took 10 s: loading 1.9, plan 3.7, 25 lines 4.5.
+- `sections` beside `writers`: a cut re-prefills under the new tags as ever, also when ACE wrote the label.
+- `ACE_CLOSED` ends the song's score like YuE2's own end token.
+- Out of room: `whole_bars` cuts ACE's part after the last line of notes with both voices equally far, and whose turn
+  it is and which entries came is read again from what stays. At `--max-abc` the score ends there; at ACE's own
+  limit (8192 tokens) `writers_yield` gives the pen to YuE2. ACE has read the lines that went, so it is freed and later
+  turns of it are refused (`writers_refuse`): the entry gets a `note` in `writers.json`. A turn is not begun with fewer
+  than 128 tokens left of either (`ACE_ROOM`); under the cap that is known before ACE is loaded.
+- An error in a turn goes to `fail_job`: it ends the program, or with `--continue-on-error` the song.
+- `sections` in ACE's lines: only the last label is a cut. Each one empties the slot and prefills the whole history,
+  so an earlier one leaves nothing behind. `section_cuts` counts those made.
+- The environment variable `YUE2_TEST_ACE_LIMIT` lowers ACE's own limit, for tests.
 
-- the vendored loader calls `exit(1)` on a missing tensor or a failed allocation;
-- it does not look at the status of a graph computation: a lost device shows as bad logits, not an error;
-- its CPU backend always takes half the hardware threads, no `--threads`.
+### Checked
+
+Arc, AR Q8_0 and ACE BF16 in one process, YuE2's default caps, 60 to 500 codes per run; `cmp` of the files.
+
+| | songs x seeds | |
+|---|---|---|
+| no `writers`: the committed build against this one (plain, `score_key` + `score_tempo` + `cfg_score`, `sections`, `--max-abc 300`) | 5 requests | same score, tokens, prefix, codes |
+| every section to YuE2 = no `writers` | 2 x 1 | same score, tokens, prefix, codes |
+| a section that never comes = no `writers` | 1 | same, and a warning |
+| every section to ACE = `ace-score` | 3 | same score and plan |
+| ACE opens: the lines up to the first handover = ACE alone | 3 | same, and other lines right after it |
+| YuE2 opens: likewise = YuE2 alone | 2 x 2 | same, and other lines right after it |
+| two songs with ACE in one list, `--parallel 1` | 2 | same as on their own |
+| `--max-abc` 300, 1600 in ACE's part | 2 | ends in whole bars, `truncated` |
+| `--max-abc` 12, 40, 1446 before a turn, 150 in ACE's first bars | 4 | a warning, YuE2 writes the section |
+| ACE's own limit (test variable): before a turn, in one, in its first bars | 3 | a warning, YuE2 writes on |
+| `sections` with two labels in ACE's part: one cut against two | 1 | same score, prefix, codes |
+| too little memory (a sparse file with ACE's header): before loading, at the turn, `yue2 batch` | 2 songs | that song fails with both numbers; the other renders with `--continue-on-error` |
+
+Of 12 mixed scores of three songs (ACE opening, ACE in the middle, two ACE turns, forced key and tempo from either side,
+with `sections`, with a given plan) every section has as many bars of Vocal as of Ins, no bar departs from
+its metre, and no ACE turn changed `L:`, `M:`, `K:` or the voices. The score head finds notes for every lyric line in all 12.
+
+YuE2 names its sections as it likes: of 8 seeds of a song with a `[Bridge]` tag one had a `% bridge` (two of them);
+another song had one in 2 seeds of 4, a third in 3 of 3.
+
+### Known limits
+
+- The vendored loader calls `exit(1)` on a missing tensor or a failed allocation. Only the architecture
+  and the free memory are checked before (README says so).
+- It does not look at the status of a graph computation: a lost device shows as bad logits, not an error.
+- Its CPU backend always takes half the hardware threads, no `--threads`.
+- A plan can come without a caption, although `rewrite_caption` is true: 97.5 bpm and seed 1 on one song gave
+  a plan of 36 tokens. am-synth writes the same plan and score with `bpm` 97.5; at 97, at 120 and without `bpm`
+  it writes a caption, and so does `ace-score`. Left as it is.
+- Text fed in one piece, or a history prefilled afresh, is not bit-equal to the same tokens written one by one:
+  logits off by up to 0.047 and 0.068 on two songs (Arc). For milestone 3.
+- **ACE does not obey its plan**, hence the forced lines: with D minor in the plan it wrote `K:D`, 97.5 bpm became
+  `Q:1/4=96`, and a plan of 128 bpm in 4/4 got a score in 2/4 at 64. `ace-score` only warns.
 
 ## Deviations from the spec
 
@@ -105,17 +162,24 @@ Known limits for running inside `yue2 song`:
   lyrics silently.
 - An unreadable `plan`, or one that disagrees with `score_key`, `score_tempo` or `language`, is an error
   before the model loads. Upstream drops the first and has the model write the second on from there.
-- The `ace` object is checked by every command and used by `ace-score` only. `writers` is
-  an error in every command until milestone 2.
+- `"section": "*"` in `writers`, the section after the entry before. Without it "ACE writes only the bridge" needs
+  the name and number of the section behind the bridge, which nobody knows before the score is written.
+- An entry whose section does not come does not hold up a named one behind it, as it does in `sections`:
+  what the entries say is who writes a section.
+- ACE alone (`ace-score`) forces no header line, so with `score_key` or `score_tempo` "every section to ACE"
+  can differ from it. Without them the two are the same.
+- `writers` is refused beside `handover` too: its legs reuse one take's score.
+- An unreadable `ace.plan` is a request error; one that differs from the score YuE2 opened is a warning.
 
 ## Other checks
 
 | | |
 |---|---|
 | `.github/scripts/smoke-test.sh build_ace` (all model-free tests), `yue2-cursor-words` | pass |
-| `-DYUE2_ACE=OFF` | builds, the model-free tests pass, `ace-score` says what it was built without |
+| `-DYUE2_ACE=OFF` | builds, the model-free tests pass, `ace-score` and `writers` with ACE say what it was built without |
 | `yue2 ar`, one song, 500 codes, Arc: an earlier build, this one, this one with an `ace` object | same score and codes |
-| `--cpu`, a short song | complete plan and score, 7.3 score tokens/s; not compared with am-synth |
+| `--cpu`, a short song | `ace-score`, milestone 1's first build only: complete plan and score, 7.3 score tokens/s |
+| `--cpu`, `writers`, ACE's intro and then YuE2, `--max-abc 110` | runs; ACE's turn 32 s, loading and plan included |
 | warnings in our files, GCC and Clang (syntax only) | none new |
 
 Not tested: the AMD card, the Q8_0 GGUF, Windows, macOS. On an AMD card yue2

@@ -4,6 +4,8 @@
 
 #include "stage_song.hpp"
 
+#include "stage_ace.hpp"
+
 #include "convert.hpp"
 #include "stage_ar.hpp"
 #include "stage_nar.hpp"
@@ -151,6 +153,7 @@ void usage(const char * argv0)
 	        "        [--gpu N] [--cpu] [--nar-f32] [--noise FILE] [--steps 16]\n"
 	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
+	        "        [--ace ACE.gguf]   ACE Music's language model, for a request with \"writers\"\n"
 	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
 	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
@@ -165,6 +168,7 @@ void usage_batch(const char * argv0)
 	        "        [--gpu N] [--cpu] [--nar-f32] [--steps 16]\n"
 	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
+	        "        [--ace ACE.gguf]   ACE Music's language model, for requests with \"writers\" (--parallel 1)\n"
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
 	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
 	        "        [--opus-bitrate 160]\n"
@@ -506,6 +510,17 @@ void write_result(const std::string & dir, const ArResult & ar, const std::strin
 	{
 		out["template"] = json_template(ar.tpl);
 	}
+	// SPEC_ACE §3. The AR stage left the file, or took an earlier render's away.
+	if (std::filesystem::exists(dir + "writers.json"))
+	{
+		std::string       body;
+		const std::string err = read_file(dir + "writers.json", body);
+		if (!err.empty())
+		{
+			die("%s", err.c_str());
+		}
+		out["writers"] = json::parse(body);
+	}
 	out["sample_rate"]   = SAMPLE_RATE;
 	out["audio_seconds"] = (double) audio_samples / SAMPLE_RATE;
 	out["timing"]        = timing;
@@ -540,6 +555,8 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.nar_model = need(argc, argv, i);
 		} else if (a == "--vae") {
 			p.vae_model = need(argc, argv, i);
+		} else if (a == "--ace") {
+			p.ace_model = need(argc, argv, i);
 		} else if (a == "--noise") {
 			p.noise_path = need(argc, argv, i);
 		} else if (a == "--device") {
@@ -623,6 +640,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.nar_model = need(argc, argv, i);
 		} else if (a == "--vae") {
 			p.vae_model = need(argc, argv, i);
+		} else if (a == "--ace") {
+			p.ace_model = need(argc, argv, i);
 		} else if (a == "--device") {
 			p.device = need(argc, argv, i);
 		} else if (a == "--cpu") {
@@ -1183,6 +1202,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 
 	ArBatchParams ar_params;
 	ar_params.model             = p.ar_model;
+	ar_params.ace_model         = ace_model_path(p.ace_model);
 	ar_params.device            = p.device;
 	ar_params.gpu               = p.gpu;
 	ar_params.threads           = p.threads;
@@ -1433,6 +1453,7 @@ int run_song(const SongParams & p)
 	bp.ar_model  = p.ar_model;
 	bp.nar_model = p.nar_model;
 	bp.vae_model = p.vae_model;
+	bp.ace_model = p.ace_model;
 	bp.device    = p.device;
 	bp.gpu       = p.gpu;
 	bp.steps     = p.steps;

@@ -776,7 +776,37 @@ const RequestCase REQUEST_CASES[] =
 	  "\"seed\": 2, \"rewrite_caption\": false, "
 	  "\"score_sampling\": {\"temperature\": 0.9, \"top_k\": 20, \"top_p\": 1}}", nullptr, "every key" },
 	{ "\"writers\": null",                     nullptr, "null is absent" },
-	{ "\"writers\": [{\"score\": \"ace\"}]",   "\"writers\" is not built yet", "milestone 2's key" },
+	{ "\"writers\": [{\"score\": \"ace\"}, {\"section\": \"verse\", \"score\": \"yue2\"}, "
+	  "{\"section\": \"bridge\", \"score\": \"ace\"}, {\"section\": \"*\", \"score\": \"yue2\"}, "
+	  "{\"section\": \"chorus\", \"nth\": 3, \"score\": \"ace\", \"semantic\": \"yue2\"}]", nullptr, "every form" },
+	{ "\"writers\": [{\"section\": \"bridge\", \"score\": \"ace\"}], \"score_key\": \"Gm\", \"score_tempo\": 90, "
+	  "\"score_temperature\": 0.5, \"cfg_scale\": 2", nullptr, "with a forced header and a guided render" },
+	{ "\"writers\": [{\"score\": \"ace\"}], "
+	  "\"sections\": [{\"section\": \"verse\", \"style\": \"brass band\"}]", nullptr, "beside sections" },
+	{ "\"writers\": {\"score\": \"ace\"}",   "\"writers\": must be a non-empty list", "an object" },
+	{ "\"writers\": []",                     "\"writers\": must be a non-empty list", "no entries" },
+	{ "\"writers\": [\"ace\"]",              "entry 1 is not an object", "a bare name" },
+	{ "\"writers\": [{\"section\": \"verse\"}]", "entry 1 needs a \"score\" or a \"semantic\"", "no writer" },
+	{ "\"writers\": [{\"score\": \"suno\"}]",  "\"score\" must be \"yue2\" or \"ace\"", "a third writer" },
+	{ "\"writers\": [{\"score\": null}]",      "\"score\" must be \"yue2\" or \"ace\"", "null for a writer" },
+	{ "\"writers\": [{\"score\": \"ace\", \"semantic\": \"ace\"}]", "\"semantic\": \"ace\" is not built yet",
+	  "milestone 3's key" },
+	{ "\"writers\": [{\"score\": \"ace\", \"form\": 1}]", "entry 1: unknown key \"form\"", "an unknown key" },
+	{ "\"writers\": [{\"score\": \"ace\"}, {\"score\": \"yue2\"}]", "entry 2 needs a \"section\"", "a second start" },
+	{ "\"writers\": [{\"nth\": 2, \"score\": \"ace\"}]", "entry 1 needs a \"section\"", "nth of nothing" },
+	{ "\"writers\": [{\"section\": \"*\", \"nth\": 2, \"score\": \"ace\"}]", "has no \"nth\"", "nth of any" },
+	{ "\"writers\": [{\"section\": \"verse\", \"nth\": 0, \"score\": \"ace\"}]", "\"nth\" must be an integer", "nth 0" },
+	{ "\"writers\": [{\"section\": \"verse\", \"nth\": 2, \"score\": \"ace\"}, "
+	  "{\"section\": \"verse\", \"score\": \"yue2\"}]", "entry 2: % verse 1 cannot come after", "out of order" },
+	{ KEEP_ABC ", \"writers\": [{\"score\": \"ace\"}]", "\"writers\" is not supported with \"abc\"", "a given score" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-gen bars=4\\n\", \"writers\": [{\"score\": \"ace\"}]",
+	  "\"writers\" is not supported with \"abc_template\"", "a template" },
+	{ "\"cfg_score\": 2, \"negative_lyrics\": true, \"writers\": [{\"score\": \"ace\"}]",
+	  "\"writers\" is not supported with \"cfg_score\"", "a guided score" },
+	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "
+	  "\"writers\": [{\"score\": \"ace\"}]", "\"writers\" is not supported with \"handover\"", "a handover" },
+	{ "\"cot\": \"melody\", \"writers\": [{\"score\": \"ace\"}]",
+	  "\"writers\" is not supported with \"cot\"", "cot=melody" },
 	{ "\"ace\": []",                           "\"ace\": must be an object", "a list" },
 	{ "\"ace\": {\"captoin\": \"a\"}",         "unknown key \"captoin\"", "a misspelt key" },
 	{ "\"ace\": {\"lyrics\": 3}",              "\"lyrics\" must be a string", "lyrics that are not text" },
@@ -1126,6 +1156,130 @@ void run_ace()
 	}
 }
 
+// ----------------------------------------------------------- the writers' turns ---
+
+// SPEC_ACE §3: whose turn it is, read off the score. Each step is what the writer in
+// turn wrote next, cut into tokens anywhere, and whether it loses the pen with it.
+void run_writers()
+{
+	const std::vector<WriterEntry> middle = { { "bridge", 1, true }, { "*", 1, false }, { "chorus", 3, true } };
+	const std::vector<WriterEntry> opens  = { { "", 1, true }, { "verse", 1, true }, { "verse", 2, false } };
+	struct
+	{
+		const char *                                   name;
+		const std::vector<WriterEntry> &               entries;
+		std::vector<std::pair<const char *, bool>>     steps;
+		const char *                                   turns;   // "writer section nth first-last;"
+		const char *                                   found;   // line per entry, 0 = never came
+	} cases[] = {
+		{ "middle", middle,
+		  { { "X:1\nK:C\n% ver", false }, { "se\nz4|\n", false }, { "% bridge\n", true }, { "z4|\n", false },
+		    { "% ", false }, { "chorus", false }, { "\n", true }, { "z4|\n% chorus\nz4|\n% chorus\n", true } },
+		  "yue2  0 1-5;ace bridge 1 6-7;yue2 chorus 1 8-11;ace chorus 3 12-11;", "5 7 11" },
+		{ "blank lines behind the section line", middle, { { "X:1\n% bridge\n\n\n", true }, { "z4|\n", false } },
+		  "yue2  0 1-4;ace bridge 1 5-5;", "2 0 0" },
+		{ "\"*\" waits for its bridge", middle, { { "% verse\n% chorus\n% verse\n", false } }, "yue2  0 1-3;", "0 0 0" },
+		{ "a bridge that never comes holds up nobody", middle, { { "% chorus\n% chorus\n% chorus\n", true } },
+		  "yue2  0 1-3;ace chorus 3 4-3;", "0 0 3" },
+		{ "ACE opens and keeps an entry of its own", opens, { { "X:1\n% verse\n", false }, { "z4|\n% verse\n", true } },
+		  "ace  0 1-4;yue2 verse 2 5-4;", "1 2 4" },
+		{ "a comment, a directive, a label that only starts alike", middle,
+		  { { "%%bridge\nz4| % bridge\n% bridge 2\n", false } }, "yue2  0 1-3;", "0 0 0" },
+	};
+	for (const auto & c : cases)
+	{
+		WriterTurns t = writers_start(c.entries);
+		for (size_t i = 0; i < c.steps.size(); i++)
+		{
+			const bool lost = writers_read(t, c.steps[i].first);
+			check(lost == c.steps[i].second, strf("writers(%s), step %zu", c.name, i + 1).c_str(), lost ? "handed over" : "kept",
+			      c.steps[i].second ? "handed over" : "kept");
+		}
+		std::string turns, found;
+		for (const WriterTurn & w : t.turns)
+		{
+			turns += strf("%s %s %d %d-%d;", w.ace ? "ace" : "yue2", w.section.c_str(), w.nth, w.first, w.last);
+		}
+		for (const WriterEntry & e : t.entries)
+		{
+			found += strf("%s%d", found.empty() ? "" : " ", e.line);
+		}
+		check(turns == c.turns, strf("writers(%s): turns", c.name).c_str(), turns, c.turns);
+		check(found == c.found, strf("writers(%s): entries", c.name).c_str(), found, c.found);
+	}
+
+	// "*" passed by, by an entry of a name behind it: it cannot come any more, which is no
+	// surprise worth a warning. A "*" nothing passed has no note.
+	{
+		WriterTurns t = writers_start(middle);
+		writers_read(t, "% bridge\n");
+		const bool open = t.entries[1].note.empty();
+		writers_read(t, "z4|\n% chorus\n");
+		const bool taken = t.entries[1].found && t.entries[1].note.empty();
+		WriterTurns o = writers_start({ { "verse", 1, true }, { "verse", 2, false }, { "*", 1, true }, { "chorus", 1, true } });
+		writers_read(o, "% verse\n");
+		writers_read(o, "% chorus\n");
+		check(open && taken && !o.entries[2].found && o.entries[2].note == "overtaken by a later entry" &&
+		      o.entries[1].note.empty() && o.entries[3].found, "writers: \"*\" overtaken", o.entries[2].note, "overtaken by a later entry");
+	}
+
+	// A turn that is not taken, in the middle and at the start, and one that ends early.
+	{
+		WriterTurns t = writers_start(middle);
+		writers_read(t, "X:1\n% bridge\n");
+		writers_refuse(t, "no");
+		const bool stays = !t.ace() && t.turns.size() == 1 && t.entries[0].found && t.entries[0].note == "no";
+		const bool on    = !writers_read(t, "z4|\n% verse\n") && writers_read(t, "% chorus\n% chorus\n% chorus\n");
+		writers_read(t, "V: Vocal\nz4|\nV: Ins\nZ|\n");
+		writers_yield(t);
+		writers_read(t, "z4|\n");
+		check(stays && on && t.turns.size() == 3 && !t.ace() && t.turns[1].first == 8 && t.turns[1].last == 11 &&
+		      t.turns[2].first == 12 && t.turns[2].last == 12 && t.turns[2].section.empty(), "writers_refuse, writers_yield",
+		      strf("%zu turns, the last from %d", t.turns.size(), t.turns.back().first), "3 turns, the last from 12");
+		WriterTurns o = writers_start(opens);
+		writers_refuse(o, "no");
+		check(!o.ace() && o.turns.size() == 1 && writers_read(o, "% verse\n"), "writers_refuse at the start", "", "");
+	}
+
+	// Where a part that has to be cut can end: whole lines, both voices equally far.
+	const std::string head = "X:1\nK:C\n% verse\nV: Vocal\n\"C\"c4|d4|\nV: Ins\nZ2|\n% bridge\n";
+	const std::string two  = "V: Vocal\ne4|z4|\nV: Ins\nZ2|\n";
+	const struct { const char * name; std::string part, want; } parts[] = {
+		{ "whole",                       two,                                             two },
+		{ "a bare V: line",              two + "V: Vocal\n",                              two },
+		{ "one voice ahead",             two + "V: Vocal\ne4|f4|\nV: Ins\n",             two },
+		{ "one voice short of a bar",    two + "V: Vocal\ne4|f4|\nV: Ins\nZ|\n",         two },
+		{ "half a line",                 two + "V: Vocal\ne4|f4|\nV: Ins\nZ",            two },
+		{ "a section line",              two + "% chorus\nV: Vocal\nV",                  two },
+		{ "a field and a blank line",    two + "\nM:3/4\n",                              two + "\n" },
+		{ "nothing whole",               "V: Vocal\ne4|z4|\nV: Ins\n",                   "" },
+		{ "nothing",                     "",                                              "" },
+	};
+	for (const auto & p : parts)
+	{
+		const std::string got = whole_bars(head, p.part);
+		check(got == p.want, strf("whole_bars(%s)", p.name).c_str(), got, p.want);
+	}
+	check(whole_bars("", head).size() == head.size() - strlen("% bridge\n") && whole_bars("", "X:1\nK:C\n").empty(),
+	      "whole_bars(from the start)", whole_bars("", head), "up to the bridge");
+
+	// Without an entry for the start, and without "writers" at all, YuE2 has the pen.
+	WriterTurns none;
+	check(!writers_start(middle).ace() && writers_start(opens).ace() && !none.ace() &&
+	      !writers_read(none, "K:Gm\n% bridge\n"), "writers_start", "", "");
+
+	check(drop_line("a\nb\nc") == "a\nb\n" && drop_line("a\nb\n") == "a\n" && drop_line("a\n").empty() &&
+	      drop_line("").empty(), "drop_line", drop_line("a\nb\nc"), "a, b");
+
+	Request req;
+	req.score_key   = "Gm";
+	req.score_tempo = 97.5;
+	const ForcedLine q = forced_line(req, CUT_TEMPO, "Q:1/4=", 2);
+	const ForcedLine k = forced_line(req, CUT_KEY_INSERT, "%", 0);
+	check(q.text == "1/4=97.5\n" && q.wrote == "1/4=" && !q.insert, "forced_line(Q:)", q.text + q.wrote, "1/4=97.5");
+	check(k.text == "K:Gm\n" && k.wrote.empty() && k.insert, "forced_line(no K:)", k.text + k.wrote, "K:Gm");
+}
+
 // ----------------------------------------------------------- the row spans ---
 
 // SPEC_NEGATIVE §8.2: a branch row carries exactly the ids the phase's sampler
@@ -1400,6 +1554,7 @@ int main(int argc, char ** argv)
 	run_plans();
 	run_negative();
 	run_ace();
+	run_writers();
 	run_spans();
 	run_header();
 

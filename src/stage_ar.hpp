@@ -24,6 +24,7 @@ struct DraftParams
 struct ArParams
 {
 	std::string model;
+	std::string ace_model;         // --ace: ACE Music's language model, for "writers"
 	std::string request_path;
 	std::string artifacts;
 	std::string dump_logits;
@@ -71,6 +72,7 @@ struct ArJob
 struct ArBatchParams
 {
 	std::string model;
+	std::string ace_model;                  // ACE Music's language model, for "writers"
 	std::string device   = "vulkan";
 	int         gpu      = 0;
 	int         threads  = 0;

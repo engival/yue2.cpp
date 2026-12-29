@@ -81,7 +81,7 @@ DLLs (Windows); their license texts are in the archive's `licenses/` directory.
 - **[goldhub/YuE2-VAE-RS-x3](https://huggingface.co/goldhub/YuE2-VAE-RS-x3)**
   (Ruach Studio) — CC BY-NC 4.0. Non-commercial. An alternative decoder,
   trained from m-a-p/YuE2-Vae, that `yue2 vae` can read.
-- **ACE Music v1 Flash**, by [ACE Music](https://acemusic.ai) (`yue2 ace-score`; GGUFs at
+- **ACE Music v1 Flash**, by [ACE Music](https://acemusic.ai) (`yue2 ace-score`, `writers`; GGUFs at
   [Serveurperso/ACE-Music-V1-Flash-GGUF](https://huggingface.co/Serveurperso/ACE-Music-V1-Flash-GGUF)) —
   "ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement,
   Copyright © 2026 TimeDomain, Inc. All Rights Reserved."

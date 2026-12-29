@@ -78,7 +78,7 @@ endfunction()
 # ACE Music's language model as a second writer (SPEC_ACE.md): acemusic.cpp's
 # headers, vendored in src/ace/ and read as system headers, since they are kept as
 # upstream has them. OFF compiles the stubs of src/ace_writer.hpp.
-option(YUE2_ACE "ACE Music's language model as a score writer (yue2 ace-score)" ON)
+option(YUE2_ACE "ACE Music's language model as a score writer (yue2 ace-score, \"writers\")" ON)
 message(STATUS "yue2: ACE Music score writer ${YUE2_ACE}")
 if(YUE2_ACE)
 	find_package(Threads REQUIRED)
@@ -106,6 +106,7 @@ target_include_directories(yue2-ar PRIVATE src)
 target_link_libraries(yue2-ar PRIVATE llama ggml vendor::hash vendor::nlohmann)
 target_compile_options(yue2-ar PRIVATE ${YUE2_WARN_FLAGS})
 yue2_add_draft(yue2-ar)
+yue2_add_ace(yue2-ar)
 
 # Stage 3: the NAR flow-matching half, raw ggml only (SPEC_NAR.md section 4.1).
 # vendor::nlohmann is for nothing but the safetensors header of --nar-lora.

@@ -103,7 +103,7 @@ They are optional; `convert_nar.py --lora` (baking a LoRA in) exists only there.
 **4. Write a request.** `style` and `lyrics` are required strings; `cot`
 (`off|melody|full`, default `full`), `seed` (integer in `[0, 2**63)`), `id`,
 `abc`, `abc_template` (or `lyrics_file` / `abc_file` / `abc_template_file`, below), `cfg_scale`, `negative_style`, `negative_lyrics`, `cfg_score`, `score_tempo`, `score_key`, `score_temperature`, `guidance`,
-`sections`, `semantic_keep`, `handover`, `base_take` and `ace` are optional.
+`sections`, `semantic_keep`, `handover`, `base_take`, `writers` and `ace` are optional.
 Lyrics carry `[Section]` tags on
 their own lines:
 
@@ -133,7 +133,8 @@ combine:
 | `sections` | tag swaps at named score sections |
 | `handover`, `base_take` | pass the song from one style's take to another's at a cut |
 | `semantic_keep` | keep the first N frames of an earlier render |
-| `ace` | what ACE Music's model is asked, for `yue2 ace-score` only ("Let ACE Music write the score") |
+| `writers` | YuE2 and ACE Music's model take turns at the score, section by section ("Write the score in turns") |
+| `ace` | what ACE Music's model is asked, for `writers` and `yue2 ace-score` ("Let ACE Music write the score") |
 
 **Lyrics and scores from files.** `"lyrics_file"`, `"abc_file"` and
 `"abc_template_file"` name a plain UTF-8 text file to read in place of
@@ -991,8 +992,49 @@ one is an error:
 
 Caption and lyrics together may hold 4074 characters. `abc`, `abc_template`,
 `handover` and a `cot` other than `full` are refused; options that only steer YuE2 (`cfg_score`,
-`sections`, …) are named in a warning and not used. The other commands check the `ace` object and do
-not use it. `-DYUE2_ACE=OFF` builds without the model code.
+`sections`, …) are named in a warning and not used. The other commands use the `ace` object
+only for a request with `writers`. `-DYUE2_ACE=OFF` builds without the model code.
+
+### Write the score in turns (`writers`)
+
+`yue2 song`, `yue2 ar` and `yue2 batch --parallel 1` can have both models write one score. YuE2
+then sings it as if it were its own:
+
+```json
+{ "style": "…", "lyrics": "…", "writers": [ { "section": "bridge", "score": "ace" }, { "section": "*", "score": "yue2" } ] }
+```
+
+```bash
+build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash-lm-BF16.gguf
+```
+
+- An entry says who writes (`"score"`: `"yue2"` or `"ace"`) from a section on, until the next
+  entry. `section` and `nth` (default 1) name a `% bridge` line of the score as in `sections`;
+  `"*"` is whatever section comes after the entry before; when a later entry's section comes first, it is
+  passed over without a warning. A first entry without `section`
+  holds from the start, header included; without one YuE2 opens the score.
+- The model that is writing decides which section comes next and when. The request only decides
+  who writes it. An entry whose section never comes is a warning, and `"reached": false` in `writers.json`:
+  a `[Bridge]` in the lyrics is often no `% bridge` in the score. Look at a score's
+  `% …` lines first, or name several sections.
+- `score_key` and `score_tempo` are forced whoever opens. When YuE2 opens, ACE's plan is written at its first
+  turn and gets the key, tempo and metre of the score so far; a `plan` of yours that has
+  others is a warning.
+- `score_temperature`, `--greedy` and `--stop-runaway` are for YuE2's lines only. `--max-abc` limits the whole
+  score, counted in YuE2's tokens.
+- ACE holds at most 8192 tokens of its own of a score, YuE2's lines included. When they run out, or `--max-abc` does,
+  its part ends at the last line where both voices have equally many bars. In the first case YuE2 writes on,
+  with a warning; so it does when ACE's turn comes and there is no room for one.
+- The artifacts get `writers.json` (which lines are whose; also in `plan.json` and `result.json`) and
+  `ace_plan.yaml`. `request.json` does not carry the block.
+- ACE's model is loaded at its first turn, beside YuE2's, and freed when the score is written. It needs its file's
+  size and 0.44 GiB more: 4.1 GiB free for the BF16 GGUF, on top of the 3.7 GiB that YuE2's Q8_0 AR takes.
+  With less the request is refused, before anything loads if that can be told by then.
+- An error in ACE's turn ends that song only, with `--continue-on-error`. A damaged GGUF ends the program from
+  within ACE's loader.
+
+Not with `abc`, `abc_template`, `cfg_score`, `handover`, `cot` other than `full`, `--draft` or
+several songs side by side. `"semantic": "ace"` is not built yet.
 
 ## Flow-match the semantic tokens into a latent (`yue2-nar`)
 
