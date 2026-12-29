@@ -1,14 +1,15 @@
 # Lyric and score cursors — status
 
 What they are and the files they write: README.md "Lyric and score cursors". Code:
-`src/lyric_cursor.{hpp,cpp}` (capture, readout, view); `src/stage_ar.cpp`
-(`Runner::cursor_trace`, `Runner::cursor_show`, `cursor_write`, `g_live_cursor`).
+`src/lyric_cursor.{hpp,cpp}` (capture, readout, view); `src/score_map.{hpp,cpp}` (from
+the third head to a word per note); `src/stage_ar.cpp`
+(`Runner::cursor_trace`, `Runner::cursor_show`, `cursor_write`, `score_map_write`, `g_live_cursor`).
 
 | | trace (default) | `--live-cursor` |
 |---|---|---|
 | when | after the song's tokens are finished | every semantic step |
-| heads | L14.H10 (lyrics) and L10.H3 (score) | L14.H10 |
-| output | `cursor_trace.npy`, `cursor_map.json` | a stderr display |
+| heads | L14.H10 (lyrics), L10.H3 (score), L12.H13 (the score map) | L14.H10 |
+| output | `cursor_trace.npy`, `cursor_map.json`, `score_map.json` | a stderr display |
 | guidance / `--draft` | yes / yes | yes / no |
 
 ## How
@@ -27,6 +28,49 @@ What they are and the files they write: README.md "Lyric and score cursors". Cod
   ABC_START+1 .. ABC_END.
 - Words and lines are counted as in `lyric_words()`, notes as in `score_notes()`
   (`tests/cursor_words.cpp`); a token between two counts as the next one.
+
+## The score map
+
+- While the AR writes the score, L12.H13 looks at the lyric token that comes **next**: at the
+  note for "took" of "took me" it is on "me". Read as the current word it is right on 6 % of the
+  notes, read as the next one on 90 %.
+- A word's evidence at a note is the attention between its first token (left out) and the next
+  word's first token (included), summed over all copies of the line: the head does not
+  tell the copies of a repeated line apart.
+- `score_words()` then finds the likeliest way through the lyrics in order (Viterbi), and the
+  probability of each word by forward-backward. The costs are at the top of `score_map.cpp`. The only
+  timing it uses is whether half a beat or more of rest lies before a note.
+- The queries come from the replay the trace makes anyway, so a score that was given, or written by ACE Music, is
+  read the same way as YuE2's own.
+
+Checked against the audio: a word the aligner hears clearly, whose onset falls on one
+written note, says which word that note begins. Costs tuned on 14 takes of 7 songs.
+
+| right word / right line | takes | notes | head and order | head alone | order alone |
+|---|---|---|---|---|---|
+| tuning songs | 14 | 3194 | 97.0 / 98.8 | 92.4 | 60 |
+| other songs | 10 | 1773 | 94.1 / 97.7 | 90.1 | 56 |
+| scores by ACE Music | 9 | 1669 | 96.6 / 98.7 | 94.4 | 5 |
+
+| confidence, other songs | >= 0.95 | 0.8-0.95 | 0.5-0.8 | < 0.5 |
+|---|---|---|---|---|
+| right word | 98 % | 97 % | 85 % | 48 % |
+
+Sections: 184 scores have both a `[Bridge]` with words in the lyrics and a `% bridge` of their own. The map finds the
+former in 175, 140 of them within a bar of the label, mostly on the pickup note before it. In the
+far ones that were looked at, the label is on another part of the lyrics and the notes agree
+with the syllables line by line where the map has them.
+
+The accuracy was measured with scripts that are not in this repository (they need the finished songs and an
+aligner). The C++ picks the same word as they do on all 81,354 notes of 205 scores, and on 4 songs read by the program itself.
+
+A section begins the first time a good part of it (half as many notes as its longest stretch) is sung in one go, not
+at the first note on its words: a refrain that comes round once more than it is written can run a few notes into the next section.
+That moved 8 of 2151 places.
+
+Cost, 1500 frames on the Arc: trace 0.41-0.46 s -> 0.47-0.54 s. Codes, `cursor_trace.npy` and
+`cursor_map.json` are the same as before it on six songs (own score, given, by ACE Music, `cot` off,
+instrumental, `cfg_score`).
 
 ## Measured
 
@@ -65,8 +109,30 @@ trace as such: `master` with `--parallel 1` gives other codes there when only th
 the jobs changes. Repeats of the same run agree. The live display's difference on the AMD is
 the graph split at layer 14; why that changes the rounding was not looked into.
 
+## The score map before the first code
+
+`Runner::score_map_now(q, map)` makes the map as soon as the score is finished (`js.abc_ids`), for
+code that has to know where a lyric section is before the codes are sampled. Nothing calls it
+unless asked. It saves the song's slot, replays the prefix there and puts the slot back byte for byte. The logits
+of the last decode are lost: the next thing has to be a feed. It returns an error text; without a job
+that writes a trace that is "there is no cursor trace".
+
+`YUE2_TEST_SCORE_MAP=1` calls it for every song and writes `score_map_now.json`. With and without it, Arc:
+
+- 25 songs, all codes, traces and maps byte-identical: YuE2's own score, a given one, `cfg_score`, `sections`
+  (own and given score), templates (holes, opening), `semantic_keep`, `cot` off, no words, `--parallel 4`, and the
+  14 YuE2 runs of `tests/ace_turns.py`. Also two songs with `--draft`.
+- `score_map_now.json` = `score_map.json` in every word, place and confidence (23 songs with a map).
+- 0.23 to 0.95 s a song, with two or three other runs on the card.
+
 ## Limits
 
+- The path always gives a note some word: singing that is not in the lyrics shows only as a low
+  confidence. Leaving out a whole short section (four words or so) costs about as much as a few misplaced notes, so a
+  short closing section after one the score left out can be put on the wrong words.
+- A section without words has no place in the score map.
+- Lyrics that go round in circles (one short line over and over) are followed by order and
+  rests alone; look at the confidence.
 - A `handover` song gets no trace: its prefix is not one prompt.
 - After the last line the lyric head parks on some word, or past the last one (-1): go by
   `lyric_mass`.

@@ -3,6 +3,8 @@
 // flash attention left on. The eval callback copies a head's post-RoPE K for every
 // position and its post-RoPE Q for the rows wanted out of the graph; the head's
 // attention row is then softmax(q.K / sqrt(d)) over the slot, recomputed on the CPU.
+// A third head (L12.H13) tells which word each note of the score was written for
+// (score_map.hpp).
 // Two users: the trace of every finished song (cursor_trace.npy, one replay of its
 // tokens) and the --live-cursor display (the lyric head, step by step).
 // README.md "Lyric and score cursors", src/STATUS_CURSOR.md.
@@ -34,6 +36,9 @@ struct LyricWords
 };
 
 LyricWords lyric_words(const std::string & lyrics);
+
+// "Chorus" of a "[Chorus]" line, empty for any other line.
+std::string lyric_tag(const std::string & line);
 
 // The notes and rests of a score, in the order written.
 struct ScoreNotes
@@ -96,12 +101,16 @@ public:
 	// decode, over everything slot `slot` holds up to and including `pos`.
 	CursorRead read(int row, int slot, int pos, int frame, const LyricWords & w);
 
-	// A replay chunk, one sequence: both heads are read and the graph stops after
-	// the deeper one (the logits and the later layers' KV are not computed, so the
+	// A replay chunk, one sequence: every head is read and the graph stops after
+	// the deepest one (the logits and the later layers' KV are not computed, so the
 	// slot is good for nothing but clearing). After disarm(), read_trace appends a
 	// CURSOR_COLUMNS row for every token of the chunk from position `first` on.
 	void       arm_replay(const llama_batch & b);
 	void       read_trace(int first, const LyricWords & w, std::vector<float> & rows);
+	// Score notes x words, from the last replay: how much each of `notes`, when it was
+	// written, looked at the lyrics after a word's first token, up to and including the
+	// next word's first. For score_words (score_map.hpp).
+	std::vector<float>       looked(const std::vector<int> & notes, const LyricWords & w) const;
 	// What the last replay's indices refer to: byte offsets of the score's tokens
 	// in the score text, and its notes.
 	const std::string &      score() const
@@ -127,6 +136,7 @@ public:
 	void                     report() const;
 
 private:
+	enum { LYRIC, SCORE, NEXT_WORD, N_HEADS };
 	struct Head
 	{
 		int                layer   = 0;
@@ -142,7 +152,8 @@ private:
 	};
 	struct Slot
 	{
-		std::vector<float>       k[2];    // per head, head_dim floats per position
+		std::vector<float>       k[N_HEADS];    // per head, head_dim floats per position
+		std::vector<float>       q;       // the same of NEXT_WORD's queries, in a replay
 		std::vector<llama_token> tok;
 		// The spans as last found, valid until a write lands at or before `end`.
 		const LyricWords *       for_words = nullptr;
@@ -153,6 +164,7 @@ private:
 		int                      abc_a  = 0;     // the score
 		int                      abc_b  = 0;
 		std::vector<int>         tok_word;       // per lyric token: its word, or the next one
+		std::vector<int>         word_tok;       // per word: its first token, in one with other words the next word's
 	};
 	struct Focus
 	{
@@ -166,6 +178,7 @@ private:
 	void  on_q(Head & h, ggml_tensor * t);
 	void  fail(const char * why);
 	void  find_spans(Slot & s, const LyricWords & w);
+	double weigh(const float * q, const std::vector<float> & k, int pos, std::vector<double> & weight) const;
 	Focus attend(const Slot & s, int which, int row, int pos, int a, int b,
 	             std::vector<double> & weight) const;
 
@@ -174,7 +187,7 @@ private:
 	int                 n_head_    = 16;
 	int                 head_dim_  = 128;
 	bool                live_      = false;
-	Head                heads_[2];            // the lyric head, the score head
+	Head                heads_[N_HEADS];
 
 	std::vector<Slot>   slots_;
 	bool                armed_   = false;
