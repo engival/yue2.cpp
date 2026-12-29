@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -132,6 +133,73 @@ std::string request_tags(const std::string & request_path, const std::string & b
 	}
 	tags.emplace_back("ENCODER", "yue2.cpp");
 	return "";
+}
+
+// The song's parts as a tag, for one that isn't a single model's work from start to end: what
+// was kept of an earlier render, the voices of a handover, the turns of "writers". "" for any
+// other song. From the files the AR stage left, and only the ones its manifest lists: an
+// earlier render's may lie beside them. No style and no path, as in the other tags.
+std::string parts_tag(const std::string & dir)
+{
+	const auto load = [&](const char * name)
+	{
+		std::string body;
+		return read_file(dir + name, body).empty() ? json::parse(body, nullptr, false) : json();
+	};
+	const json manifest = load("plan_manifest.json");
+	const auto listed   = [&](const char * name) { return manifest.is_object() && manifest.contains(name) ? load(name) : json(); };
+	const auto from     = [](const json & part)
+	{
+		if (!part.value("section", json()).is_string())
+		{
+			return std::string();
+		}
+		return " from " + part["section"].get<std::string>() + " " + std::to_string(part["nth"].get<int>());
+	};
+	std::map<int, std::string> parts;      // first frame -> what plays from there on
+	const json plan = listed("plan.json");
+	if (plan.is_object() && plan.contains("semantic_keep"))
+	{
+		parts[0] = "kept from an earlier render";
+		parts[plan["semantic_keep"]["frames"].get<int>()] = "new";
+	}
+	for (const json & part : listed("handover.json"))
+	{
+		if (part.value("reached", false) && part["frame"].is_number())
+		{
+			parts[part["frame"].get<int>()] = "another voice" + from(part);
+		}
+	}
+	const json writers = listed("writers.json");
+	if (writers.is_object())
+	{
+		for (const json & part : writers.value("codes", json::array()))
+		{
+			parts[part["first_frame"].get<int>()] = (part["writer"] == "ace" ? "ACE Music" : "YuE2") + from(part);
+		}
+	}
+	std::string out;
+	for (const auto & part : parts)
+	{
+		const int cs = part.first * 4;      // 25 frames a second
+		char      clock[32];
+		snprintf(clock, sizeof(clock), "%d:%02d.%02d ", cs / 6000, cs / 100 % 60, cs % 100);
+		out += (out.empty() ? "" : "; ") + (clock + part.second);
+	}
+	if (!out.empty() && parts.begin()->first > 0)
+	{
+		out = "0:00.00 first voice; " + out;
+	}
+	if (writers.is_object())
+	{
+		std::string score;
+		for (const json & turn : writers.value("turns", json::array()))
+		{
+			score += (score.empty() ? "" : "; ") + ((turn["writer"] == "ace" ? "ACE Music" : "YuE2") + from(turn));
+		}
+		out += (out.empty() ? "score: " : " | score: ") + score;
+	}
+	return out;
 }
 
 // --opus-bitrate, the same range for `song` and for `batch`.
@@ -893,6 +961,11 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 		// Finds the artifacts directory a FLAC came from without saying what is in it.
 		vae.tags = tags;
 		vae.tags.emplace_back("YUE2_ID", sha256_file_hex(dir + "semantic.npy").substr(0, 16));
+		const std::string parts = parts_tag(dir);
+		if (!parts.empty())
+		{
+			vae.tags.emplace_back("YUE2_PARTS", parts);
+		}
 	}
 
 	const double t_vae0 = now_seconds();

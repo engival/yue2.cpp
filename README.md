@@ -664,6 +664,9 @@ request names, plus the words that are sung:
   its own), `ENCODER=yue2.cpp`, and `YUE2_ID` — the first 16 hex digits of the
   SHA-256 of `semantic.npy`, which finds the artifacts directory a file came from
   without saying anything about it.
+- `YUE2_PARTS`, only in a song put together from parts (`writers`, `handover`,
+  `semantic_keep`): where each begins and whose it is, and who wrote the score. Example:
+  `0:00.00 ACE Music; 0:06.08 YuE2 from verse 1 | score: ACE Music; YuE2 from verse 1`.
 - Never written: the style, the seed (it repeats a song only on the same card,
   build and batch shape — `semantic.npy` is the durable record), `id`, paths.
 - `--no-tags` writes none: the file as earlier versions made it. The standalone
