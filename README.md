@@ -664,9 +664,10 @@ request names, plus the words that are sung:
   its own), `ENCODER=yue2.cpp`, and `YUE2_ID` — the first 16 hex digits of the
   SHA-256 of `semantic.npy`, which finds the artifacts directory a file came from
   without saying anything about it.
-- `YUE2_PARTS`, only in a song put together from parts (`writers`, `handover`,
-  `semantic_keep`): where each begins and whose it is, and who wrote the score. Example:
-  `0:00.00 ACE Music; 0:06.08 YuE2 from verse 1 | score: ACE Music; YuE2 from verse 1`.
+- Only in a song put together from parts (`writers`, `handover`, `semantic_keep`), one tag per phase:
+  `YUE2_SCORE`, who wrote the score, and `YUE2_SEMANTIC`, who performed it (the semantic tokens), and when.
+  The sound itself is always rendered by YuE2's NAR and VAE. ACE Music wrote the intro, YuE2 plays and sings everything:
+  `YUE2_SCORE=ACE Music; YuE2 (from verse 1)`, `YUE2_SEMANTIC=0:00.00-4:18.20 YuE2`.
 - Never written: the style, the seed (it repeats a song only on the same card,
   build and batch shape — `semantic.npy` is the durable record), `id`, paths.
 - `--no-tags` writes none: the file as earlier versions made it. The standalone
@@ -1042,8 +1043,9 @@ several songs side by side.
 
 ### Play the song in turns (`"semantic"` in `writers`)
 
-Both models write the same audio codes, so either can perform a section too. The use this was built for: ACE
-composes and plays the intro, YuE2 writes the rest and sings the song.
+Both models write the same audio codes, so either can perform a section too. Try the score alone first (above):
+in our listening YuE2 performs a score of ACE's better than ACE does, and most of what ACE adds is in the score.
+This is for a section whose playing you want from ACE as well, here the intro.
 
 ```json
 { "style": "…", "lyrics": "…", "writers": [ { "score": "ace", "semantic": "ace" }, { "section": "verse", "score": "yue2", "semantic": "yue2" } ] }

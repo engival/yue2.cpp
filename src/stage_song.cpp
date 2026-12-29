@@ -135,11 +135,13 @@ std::string request_tags(const std::string & request_path, const std::string & b
 	return "";
 }
 
-// The song's parts as a tag, for one that isn't a single model's work from start to end: what
-// was kept of an earlier render, the voices of a handover, the turns of "writers". "" for any
-// other song. From the files the AR stage left, and only the ones its manifest lists: an
-// earlier render's may lie beside them. No style and no path, as in the other tags.
-std::string parts_tag(const std::string & dir)
+// Who wrote what, one tag per phase, for a song that isn't a single run of YuE2's from start to
+// end: YUE2_SCORE, the score, and YUE2_SEMANTIC, the performance (the semantic tokens), with
+// the seconds each part has. For what was kept of an earlier render, the styles of a handover
+// and the turns of "writers"; any other song gets neither. From the files the AR stage left,
+// and only the ones its manifest lists: an earlier render's may lie beside them. No style and
+// no path, as in the other tags.
+void phase_tags(const std::string & dir, int frames, flac::Tags & tags)
 {
 	const auto load = [&](const char * name)
 	{
@@ -148,58 +150,72 @@ std::string parts_tag(const std::string & dir)
 	};
 	const json manifest = load("plan_manifest.json");
 	const auto listed   = [&](const char * name) { return manifest.is_object() && manifest.contains(name) ? load(name) : json(); };
-	const auto from     = [](const json & part)
+	const auto section  = [](const json & part)
 	{
-		if (!part.value("section", json()).is_string())
-		{
-			return std::string();
-		}
-		return " from " + part["section"].get<std::string>() + " " + std::to_string(part["nth"].get<int>());
+		return part.value("section", json()).is_string()
+			? part["section"].get<std::string>() + " " + std::to_string(part["nth"].get<int>()) : std::string();
 	};
-	std::map<int, std::string> parts;      // first frame -> what plays from there on
-	const json plan = listed("plan.json");
-	if (plan.is_object() && plan.contains("semantic_keep"))
+	const auto who = [](const json & part) { return std::string(part["writer"] == "ace" ? "ACE Music" : "YuE2"); };
+	const auto from = [&](const json & part) { return section(part).empty() ? "" : " (from " + section(part) + ")"; };
+	const json plan     = listed("plan.json");
+	const json handover = listed("handover.json");
+	const json writers  = listed("writers.json");
+	const bool kept     = plan.is_object() && plan.contains("semantic_keep");
+	if (!kept && !handover.is_array() && !writers.is_object())
 	{
-		parts[0] = "kept from an earlier render";
-		parts[plan["semantic_keep"]["frames"].get<int>()] = "new";
+		return;
 	}
-	for (const json & part : listed("handover.json"))
+
+	const json  request = load("ar_request.json");
+	std::string score;
+	if (writers.is_object())
+	{
+		for (const json & turn : writers.value("turns", json::array()))
+		{
+			score += (score.empty() ? "" : "; ") + who(turn) + from(turn);
+		}
+	} else if (request.is_object() && request.value("cot", json()) == "off") {
+		score = "none";
+	} else {
+		score = request.is_object() && request.contains("abc") ? "given with the request" : "YuE2";
+	}
+
+	std::map<int, std::string> parts;      // first frame -> whose codes begin there
+	parts[0] = kept ? "kept from an earlier render" : handover.is_array() ? "YuE2, first style" : "YuE2";
+	if (kept)
+	{
+		parts[plan["semantic_keep"]["frames"].get<int>()] = "YuE2";
+	}
+	for (const json & part : handover)
 	{
 		if (part.value("reached", false) && part["frame"].is_number())
 		{
-			parts[part["frame"].get<int>()] = "another voice" + from(part);
+			parts[part["frame"].get<int>()] = "YuE2, another style" + from(part);
 		}
 	}
-	const json writers = listed("writers.json");
 	if (writers.is_object())
 	{
 		for (const json & part : writers.value("codes", json::array()))
 		{
-			parts[part["first_frame"].get<int>()] = (part["writer"] == "ace" ? "ACE Music" : "YuE2") + from(part);
+			parts[part["first_frame"].get<int>()] = who(part) + from(part);
 		}
 	}
-	std::string out;
-	for (const auto & part : parts)
+	const auto clock = [](int frame)
 	{
-		const int cs = part.first * 4;      // 25 frames a second
-		char      clock[32];
-		snprintf(clock, sizeof(clock), "%d:%02d.%02d ", cs / 6000, cs / 100 % 60, cs % 100);
-		out += (out.empty() ? "" : "; ") + (clock + part.second);
-	}
-	if (!out.empty() && parts.begin()->first > 0)
+		const int cs = frame * 4;      // 25 frames a second
+		char      text[32];
+		snprintf(text, sizeof(text), "%d:%02d.%02d", cs / 6000, cs / 100 % 60, cs % 100);
+		return std::string(text);
+	};
+	std::string semantic;
+	for (auto part = parts.begin(); part != parts.end(); ++part)
 	{
-		out = "0:00.00 first voice; " + out;
+		const auto next = std::next(part);
+		semantic += (semantic.empty() ? "" : "; ") + clock(part->first) + "-" +
+			clock(next == parts.end() ? frames : next->first) + " " + part->second;
 	}
-	if (writers.is_object())
-	{
-		std::string score;
-		for (const json & turn : writers.value("turns", json::array()))
-		{
-			score += (score.empty() ? "" : "; ") + ((turn["writer"] == "ace" ? "ACE Music" : "YuE2") + from(turn));
-		}
-		out += (out.empty() ? "score: " : " | score: ") + score;
-	}
-	return out;
+	tags.emplace_back("YUE2_SCORE", score);
+	tags.emplace_back("YUE2_SEMANTIC", semantic);
 }
 
 // --opus-bitrate, the same range for `song` and for `batch`.
@@ -961,11 +977,7 @@ Rendered render_job(const BatchParams & p, const ArJob & job, const ArResult & a
 		// Finds the artifacts directory a FLAC came from without saying what is in it.
 		vae.tags = tags;
 		vae.tags.emplace_back("YUE2_ID", sha256_file_hex(dir + "semantic.npy").substr(0, 16));
-		const std::string parts = parts_tag(dir);
-		if (!parts.empty())
-		{
-			vae.tags.emplace_back("YUE2_PARTS", parts);
-		}
+		phase_tags(dir, (int) frames, vae.tags);
 	}
 
 	const double t_vae0 = now_seconds();
