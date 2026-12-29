@@ -9,10 +9,13 @@
 #	  changes neither L: nor K: nor the voices;
 #	- YuE2's codes are its own alone up to the first handover, and a "frame" is obeyed;
 #	- ACE plays the opening: YuE2 comes in lead_frames before the place where the cursor finds its section;
+#	- a cast by section name is the list of entries that says the same;
+#	- one given score, two casts: the codes are the same up to the first turn that only one
+#	  writers.json has (writer and first frame), from the first frame on if they open with different writers, and every section is played by whom the cast names, in order;
 #	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
 #	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Fourteen runs, about four minutes on a desktop card. Exit 0 = every case held.
+# Eighteen runs, about four minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -122,6 +125,11 @@ def main():
 		size = int(re.search(rb"'descr': '<i(\d)'", data[:at])[1])
 		return [data[i:i + size] for i in range(at, len(data), size)]
 
+	# Where the codes of two casts on one score part: at the first turn that only one of them has.
+	def split(*took):
+		one, other = ({(c["first_frame"], c["writer"]) for c in w["codes"]} for w in took)
+		return min(one ^ other)[0]
+
 	yue2 = run("yue2")
 	ace = run("ace", alone=True)
 
@@ -177,6 +185,31 @@ def main():
 		turns = json.loads(read(out, "writers.json"))["codes"]
 		check([t["writer"] for t in turns] == ["ace", "yue2"] and turns[1]["placed_by"] == "cursor" and
 			turns[1]["heard_frame"] - 12 == turns[1]["first_frame"], "codes_by_cursor: %s" % turns[1:])
+		opening = {"intro": "ace", names[0] + " 1": "ace", "*": "yue2"}
+		cast = run("cast_as_list", {"score": opening, "semantic": opening}, frames=1500)
+		check(all(read(cast, f) == read(out, f) for f in ("score.abc", "abc_tokens.npy", "semantic.npy")), "cast_as_list: as codes_by_cursor")
+
+	given = {"abc": read(yue2, "score.abc").decode()}
+	names = [r["name"] for r in sections(score(yue2))[0]]
+	odd = "%s %d" % (names[-1], names.count(names[-1]))      # the last section, for one of the casts only
+	casts = [{"verse": "ace"}, {"verse": "ace", odd: {"by": "yue2" if names[-1] == "verse" else "ace", "lead_frames": 5}}]
+	pair = [run(name, {"semantic": c}, frames=4000, more=given) for name, c in zip(("cast_a", "cast_b"), casts)]
+	took = [json.loads(read(out, "writers.json")) for out in pair]
+	for name, w in zip(("cast_a", "cast_b"), took):
+		who = [e["semantic"] for e in w["entries"]]
+		turns = [[e["section"], e["nth"], e["semantic"]] for k, e in enumerate(w["entries"]) if k == 0 or who[k] != who[k - 1]]
+		heard = [e["cursor_frame"] for e in w["entries"]]
+		check([[c["section"], c["nth"], c["writer"]] for c in w["codes"]] == turns, "%s: %s" % (name,
+			", ".join("%s %d %s %d-%d" % (c["section"], c["nth"], c["writer"], c["first_frame"], c["last_frame"]) for c in w["codes"])))
+		check(None not in heard and heard == sorted(heard), "%s: every section is heard, in the score's order: %s" % (name, heard))
+		check(w["turns"] == [] and all(c["reached"] for c in w["cast"]), "%s: nobody wrote the score" % name)
+	one, other = (codes(out) for out in pair)
+	first = split(*took)
+	check(first > 0 and one[:first] == other[:first] and one[first:first + 25] != other[first:first + 25],
+		"cast_a, cast_b: the same codes up to frame %d" % first)
+	out = run("cast_c", {"semantic": {"*": "ace" if took[0]["codes"][0]["writer"] == "yue2" else "yue2"}}, frames=300, more=given)
+	first = split(took[0], json.loads(read(out, "writers.json")))
+	check(first == 0 and codes(out)[:25] != one[:25], "cast_a, cast_c: they open with different writers, first difference %d" % first)
 
 	# The longest prefix of a list decides how many tokens are read at once, and that moves the
 	# logits a little: the same second song beside both makes the two alike.

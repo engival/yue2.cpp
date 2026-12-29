@@ -160,7 +160,8 @@ YuE2 to ACE. `ace_perform` starts the writer's music stage, `ace_play` draws.
   makes no draw for ACE's frames; draws for frames of its own that were dropped stay spent.
 - **The slot.** A measured turn has emptied it, so `Runner::play_on` prefills the song so far, also when ACE then plays nothing.
 - **The end token** is not masked for YuE2 while a turn is still to come: if it is drawn, that step is drawn again without
-  it. Masked, it would have changed YuE2's codes before the first handover. ACE's is masked. The first such frame of a turn is `wanted_end_frame`, unless it is cut.
+  it. Masked, it would have changed YuE2's codes before the first handover. ACE's was masked in milestone 3 and is drawn again too since
+  the cast (below). The first such frame of a turn is `wanted_end_frame`, unless it is cut.
 - ACE reads the song anew (`ace_perform`) when codes it drew were dropped, as its state cannot go back. A turn after
   YuE2's codes is fed them, 1024 at a time: 3600 in one piece took 0.8 GB for a second. YuE2's part of a score is
   still read in one piece: 450 MB beside the weights with 1900 tokens, hence the larger reserve without codes too.
@@ -216,6 +217,53 @@ Memory on the card, song C: 3.7 GiB with YuE2 alone, 7.7 with both models throug
 last turn; at most 7.8. The four intro songs: at most 7.6 to 7.9. ACE draws about 100 codes/s, YuE2 the same. Song C took 124 s for 219 s
 of music, 54 of them for the codes; ACE's turn (reading 7000 tokens, 818 codes, two replays) 12 s. An intro turn takes 3.6 s.
 
+## A cast by section name, a given score
+
+`"writers"` as an object is a `WriterCast`: two lists of keys. It has no entries of its own; `writers_read` makes one for every label
+as it comes (`cast_find`: "name nth", then the name, then `*`), and from there on the code is the list's. `cast_opens`: the start of the score is
+`intro`'s or `*`'s. In `code_turns` the first section has frame 0 and every section with a bar gets a turn.
+With `"abc"` the entries are read off the given score before the first code (`Runner::enter`), `turns` is empty and the plan is
+written against its header, as for a score without a turn of ACE's.
+
+What differs from the list, which keeps its places and codes:
+
+- **The look-ahead goes by the section heard last** (`code_turns_drift`). Players drift from the clock slowly: in 301 stored songs the
+  distance between two neighbouring sections as heard is the clock's within -40 to +23 frames (1 % and 99 %, 1613 pairs), while the place itself
+  is off by -215 to +139. So the next place is looked for 50 frames behind where it is expected, where the list goes by the clock + 25.
+  That is right the first time in 99 % and throws away 54 frames on average instead of 77. It is also the fallback's place when the cursor does not
+  find a section.
+- **A section is looked for behind the beginning of the turn in progress only**, so an earlier copy of a chorus cannot be taken for this
+  one. In the 301 songs the cursor never did: of 1723 sections one is not found and seven are placed more than a second from the best
+  single cut between "before" and "from here on".
+- `writers.json` has `cast`, and for every section `clock_frame` and `cursor_frame`.
+
+ACE's end token is now drawn again without it, as YuE2's, where it was masked: else a turn's codes could depend on whether
+another one comes behind it, and two casts differ before their first difference. So a song with the list form can differ from
+an earlier build's from the frame on at which ACE drew the end token in a turn that was not the last. None of the 8 below did.
+
+Two casts on one score part at the first (writer, first frame) that only one of them has. A label at the end of the score without
+a bar gets no turn, in the list neither: YuE2 used to play 30 s past the score's end to look for it, and the other writer had the rest.
+
+Checked, AMD unless it says Arc:
+
+| | |
+|---|---|
+| `yue2-guidance` | 497 cases, 0 failures (the cast's choice of writer, its turns, drift, refusals) |
+| `tests/ace_turns.py`, eighteen runs | pass; two casts on one score have the same codes up to the first turn only one of them has |
+| no `writers`: score, prefix and 500 codes of 4 requests | byte-identical to the build before `writers` |
+| the list: scores and whole songs' codes of 8 requests | byte-identical to the build before the cast |
+| three and four choruses in a song | each found in its own place |
+| 10 changes, song of 4:20 | codes 63.0 s, YuE2 alone 31.5 s |
+| 12 changes, interludes of one bar (turns of 40 to 49 frames) | codes 55.2 s; 2.6 to 3.7 s for each such turn |
+| 6 changes, song of 3:39 | codes 42.4 s, YuE2 alone 25.5 s |
+| 10 changes, song of 4:26, Arc B70 | codes 89 s |
+
+On the 7900 XTX the same request gives the same codes in every run of its own, but not with `--live-cursor` and not as the second
+job of a serial batch. The builds before the cast and before `writers` do the same there; it is the card's rounding, which README says of
+both. So an A/B pair needs two runs.
+
+A section shorter than its `lead_frames`, or one the player skips, leaves the turn in progress a single frame. It did not come up.
+
 ### Known limits
 
 - The vendored loader calls `exit(1)` on a missing tensor or a failed allocation. Only the architecture
@@ -249,7 +297,8 @@ of music, 54 of them for the codes; ACE's turn (reading 7000 tokens, 818 codes, 
 
 - `"semantic"` turns are placed by the cursor and not by the score's clock less `lead_frames` (above). `lead_frames` is a key of
   the entry, and counts from the place the cursor found.
-- YuE2's end token is drawn again, not barred (above).
+- YuE2's end token is drawn again, not barred (above), and so is ACE's.
+- A cast's `*` without a section, and a phase without keys, are no warning.
 
 ## Other checks
 

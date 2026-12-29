@@ -767,13 +767,20 @@ std::string ace_play(AceWriter & w, std::vector<int32_t> & codes, int until, boo
 		{
 			break;
 		}
-		if (!may_end)
+		const auto draw = [&]()
+		{
+			lm_distribution(w.logits.data(), w.tokens, LM_STAGE_MUSIC, w.job.sampling[LM_STAGE_MUSIC], w.codes, w.candidates);
+			return lm_draw(w.candidates, w.job.seed + LM_MUSIC_SEED_OFFSET, (int64_t) w.codes.size());
+		};
+		int token = draw();
+		// Again without the end, rather than without it from the start: so a turn's codes do not
+		// depend on whether another one is to come.
+		if (!may_end && lm_stage_stops(w.tokens, LM_STAGE_MUSIC, token, ""))
 		{
 			w.logits[(size_t) (w.tokens.eos - row0)]    = -INFINITY;
 			w.logits[(size_t) (w.tokens.im_end - row0)] = -INFINITY;
+			token = draw();
 		}
-		lm_distribution(w.logits.data(), w.tokens, LM_STAGE_MUSIC, w.job.sampling[LM_STAGE_MUSIC], w.codes, w.candidates);
-		const int token = lm_draw(w.candidates, w.job.seed + LM_MUSIC_SEED_OFFSET, (int64_t) w.codes.size());
 		if (lm_stage_stops(w.tokens, LM_STAGE_MUSIC, token, ""))
 		{
 			ended   = true;

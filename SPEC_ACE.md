@@ -83,16 +83,23 @@ cast per phase:
 - The two casts are independent. A phase left out is YuE2's.
 - The start of the score, header included, is written by whoever has `intro` (else `*`). If the
   first section line is another section, that one's writer goes on from it. In the codes the
-  start belongs to the first section.
+  start belongs to whoever has the first section.
 - Each section is looked up as its label comes, so any number of turns, in any order.
   Neighbouring sections of one writer are one turn.
 - A value may be an object, `{ "by": "ace", "lead_frames": 0 }`, in `semantic`. `frame` stays with the list.
 - `writers.json`, `YUE2_SCORE` and `YUE2_SEMANTIC` show the turns as with the list. A key that
-  matched no section is a warning and is listed as not reached.
+  matched no section is a warning and is listed as not reached; `"*"` that matched none is only listed.
+- A label at the end of the score, with no bar behind it, gets no turn at the codes, in the list neither.
+- Where a section is looked for: the list goes by the clock (§4), a cast by how far ahead of the clock the
+  section heard last was, and 50 frames more. That moves little from one section to the next. It is the fallback too.
+- Known limit: a section shorter than its `lead_frames`, or one the player skips, leaves the turn
+  in progress one frame.
 
 **A given score.** With `"abc"` only the semantic side is cast (list or object); a `score` in it is
 a request error. It is what an A/B test needs: one score, two casts. The codes are the same up to
-the first frame at which the casts differ.
+the first turn, by writer and first frame, that only one of the two songs has: from frame 0 if they open with different writers.
+They are not those of the render the score came from: a score written token by token leaves other rounding behind than one that
+is read. ACE's plan is written anew for a given score unless `ace.plan` is given.
 
 ## 3. Turn-taking on the score
 
@@ -149,8 +156,9 @@ the intro, YuE2 sings the song.
   random stream go on. How the stream is counted over frames it did not draw is written
   down in STATUS.
 - **The end token** does not end the song while an entry that changes the writer is still to
-  come. ACE's is masked. YuE2's is drawn again without it: masked from the start it would change the
-  codes before the first handover. So YuE2 may play on past its own ending: a warning, and
+  come. Where a model draws it, the step is drawn again without it: masked from the start it would change the
+  codes before the next handover, and two casts would differ before their first difference. (ACE's was masked before the cast: a
+  list song can differ from an earlier build's where ACE drew the end token in a turn that was not the last.) So YuE2 may play on past its own ending: a warning, and
   `wanted_end_frame` in `writers.json`. An entry whose frame is never reached (`--max-semantic`) is a warning.
 - **When.** The score's clock is no place for the switch: by it ACE sang the first word
   itself in three intros of three, and players run seconds ahead of it late in a song. So the
@@ -162,7 +170,7 @@ the intro, YuE2 sings the song.
 - **No room.** ACE without room for the score or for more codes leaves the rest to YuE2, with a warning.
   An error only when the whole song is ACE's and there is room for none of it.
 - Codes ACE drew and lost to a cut are in its state: a later turn of its reads the song anew.
-- Refused, before anything loads: `semantic_keep`, `cfg_scale` other than 1, `guidance`,
+- Refused, before anything loads: `semantic_keep` (beside any `writers`), `cfg_scale` other than 1, `guidance`,
   and `--draft` beside an ACE semantic turn, until one of them is wanted.
 - `sections` go on applying to YuE2's frames.
 - ACE's model stays loaded from the score to its last semantic turn when it has both, and is

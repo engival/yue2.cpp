@@ -168,9 +168,10 @@ void phase_tags(const std::string & dir, int frames, flac::Tags & tags)
 
 	const json  request = load("ar_request.json");
 	std::string score;
-	if (writers.is_object())
+	const json  turns = writers.is_object() ? writers.value("turns", json::array()) : json::array();      // [] = "abc"
+	if (!turns.empty())
 	{
-		for (const json & turn : writers.value("turns", json::array()))
+		for (const json & turn : turns)
 		{
 			score += (score.empty() ? "" : "; ") + who(turn) + from(turn);
 		}

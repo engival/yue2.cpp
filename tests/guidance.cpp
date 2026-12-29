@@ -783,7 +783,25 @@ const RequestCase REQUEST_CASES[] =
 	  "\"score_temperature\": 0.5, \"cfg_scale\": 2", nullptr, "with a forced header and a guided render" },
 	{ "\"writers\": [{\"score\": \"ace\"}], "
 	  "\"sections\": [{\"section\": \"verse\", \"style\": \"brass band\"}]", nullptr, "beside sections" },
-	{ "\"writers\": {\"score\": \"ace\"}",   "\"writers\": must be a non-empty list", "an object" },
+	{ "\"writers\": \"ace\"",               "\"writers\": must be a non-empty list of entries, or an object", "a name" },
+	{ "\"writers\": {\"score\": {\"intro\": \"ace\", \"*\": \"yue2\"}, \"semantic\": {\"intro\": \"yue2\", \"verse\": \"ace\", "
+	  "\"bridge 2\": {\"by\": \"ace\", \"lead_frames\": 0}}}", nullptr, "a cast" },
+	{ "\"writers\": {\"semantic\": {\"verse\": \"ace\"}}, \"sections\": [{\"section\": \"verse\", \"style\": \"loud\"}]", nullptr, "a cast beside sections" },
+	{ KEEP_ABC ", \"writers\": {\"semantic\": {\"verse\": \"ace\"}}", nullptr, "a cast at a given score" },
+	{ KEEP_ABC ", \"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\"}]", nullptr, "a list at a given score" },
+	{ KEEP_ABC ", \"writers\": {\"score\": {}, \"semantic\": {\"verse\": \"ace\"}}", "is not supported with \"abc\" and a \"score\"", "a cast that writes a given score" },
+	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, \"writers\": {\"semantic\": {\"verse\": \"yue2\"}}",
+	  "is not supported with \"semantic_keep\"", "a cast behind kept codes" },
+	{ "\"writers\": {}",                     "\"writers\": needs a \"score\" or a \"semantic\"", "an empty cast" },
+	{ "\"writers\": {\"verse\": \"ace\"}",   "\"writers\": unknown key \"verse\" (score, semantic)", "a cast without a phase" },
+	{ "\"writers\": {\"score\": \"ace\"}",   "\"score\" must be an object", "a phase for one writer" },
+	{ "\"writers\": {\"score\": {\"\": \"ace\"}}", "a key is a label name", "a key of no name" },
+	{ "\"writers\": {\"score\": {\"verse\": \"suno\"}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a cast's third writer" },
+	{ "\"writers\": {\"score\": {\"verse\": {\"by\": \"ace\"}}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a score's lead" },
+	{ "\"writers\": {\"semantic\": {\"verse\": {\"lead_frames\": 9}}}", "\"by\" must be", "a lead of nobody's" },
+	{ "\"writers\": {\"semantic\": {\"verse\": {\"by\": \"ace\", \"lead_frames\": 251}}}", "\"lead_frames\" must be an integer in [0, 250]", "a cast's lead" },
+	{ "\"writers\": {\"semantic\": {\"verse\": {\"by\": \"ace\", \"frame\": 251}}}", "unknown key \"frame\" (by, lead_frames)", "a cast's frame" },
+	{ "\"writers\": {\"semantic\": {\"verse\": \"ace\"}}, \"cfg_scale\": 2", "is not supported with a \"cfg_scale\"", "a guided cast" },
 	{ "\"writers\": []",                     "\"writers\": must be a non-empty list", "no entries" },
 	{ "\"writers\": [\"ace\"]",              "entry 1 is not an object", "a bare name" },
 	{ "\"writers\": [{\"section\": \"verse\"}]", "entry 1 needs a \"score\" or a \"semantic\"", "no writer" },
@@ -1175,6 +1193,123 @@ void run_ace()
 
 // ----------------------------------------------------------- the writers' turns ---
 
+// SPEC_ACE §2, "A cast by section name".
+WriterCast cast_of(const char * writers)
+{
+	WriterCast        cast;
+	const std::string err = parse_cast(json::parse(writers), cast);
+	check(err.empty(), "parse_cast", err, "");
+	return cast;
+}
+
+void run_cast()
+{
+	// The keys against each other, whatever their order.
+	WriterCast keys = cast_of("{\"semantic\": {\"*\": \"ace\", \"verse\": \"yue2\", \"verse 2\": \"ace\", \"pre chorus 2\": \"yue2\"}}");
+	const struct { const char * section; int nth; const char * key; } finds[] = {
+		{ "verse", 1, "verse" }, { "verse", 2, "verse 2" }, { "verse", 22, "verse" }, { "outro", 1, "*" },
+		{ "pre chorus", 2, "pre chorus 2" }, { "pre chorus 2", 1, "pre chorus 2" }, { "Verse", 1, "*" },
+	};
+	for (const auto & f : finds)
+	{
+		const CastKey * key = cast_find(keys.semantic, f.section, f.nth);
+		check(key != nullptr && key->name == f.key, strf("cast_find(%s, %d)", f.section, f.nth).c_str(), key ? key->name : "none", f.key);
+	}
+	check(cast_find(keys.score, "verse", 1) == nullptr && !cast_opens(keys, keys.score) && cast_opens(keys, keys.semantic) &&
+	      !cast_opens(WriterCast(), keys.semantic), "cast_opens", "", "");
+
+	// 4/4 at 120: a bar is 50 frames. A section of `bars` bars, sung throughout.
+	const std::string head = "X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\n";
+	const auto        part = [](const char * label, int bars)
+	{
+		std::string line;
+		for (int i = 0; i < bars; i++) { line += "c4|"; }
+		return bars == 0 ? strf("%% %s\n", label)
+		                 : strf("%% %s\nV: Vocal\n%s\nV: Ins\nZ%d|\n", label, line.c_str(), bars);
+	};
+	const std::string song = head + part("intro", 2) + part("verse", 4) + part("chorus", 4) + part("interlude", 1) +
+		part("verse", 4) + part("chorus", 4) + part("bridge", 2) + part("chorus", 4) + part("outro", 1);
+	const std::string odd = head + part("verse", 1) + part("fill", 1) + part("verse", 0) + part("chorus", 1) + part("fill", 2);
+	const struct { const char * name; const std::string & score; const char * writers; std::string score_turns, code_turns, notes; } cases[] = {
+		{ "the experiment", song, "{\"score\": {\"intro\": \"ace\", \"*\": \"yue2\"}, \"semantic\": {\"intro\": \"yue2\", "
+		  "\"verse\": \"ace\", \"chorus\": \"yue2\", \"bridge 2\": \"ace\", \"*\": \"yue2\"}}",
+		  "ace  1-11;yue2 verse 1 12-50;", "yue2 intro 1 0;ace verse 1 65;yue2 chorus 1 265;ace verse 2 515;yue2 chorus 2 715;", "" },
+		{ "bridge as well", song, "{\"semantic\": {\"verse\": \"ace\", \"bridge\": \"ace\"}}",
+		  "yue2  1-50;", "yue2 intro 1 0;ace verse 1 65;yue2 chorus 1 265;ace verse 2 515;yue2 chorus 2 715;ace bridge 1 915;yue2 chorus 3 1015;", "" },
+		{ "one of three choruses", song, "{\"semantic\": {\"chorus 3\": \"ace\"}}", "yue2  1-50;",
+		  "yue2 intro 1 0;ace chorus 3 1015;yue2 outro 1 1215;", "" },
+		{ "ACE but for the interlude", song, "{\"score\": {\"*\": \"ace\", \"interlude\": \"yue2\"}, \"semantic\": {\"*\": \"ace\", \"interlude\": \"yue2\"}}",
+		  "ace  1-21;yue2 interlude 1 22-26;ace verse 2 27-50;", "ace intro 1 0;yue2 interlude 1 465;ace verse 2 515;", "" },
+		{ "no intro in the score", odd, "{\"score\": {\"intro\": \"ace\"}, \"semantic\": {\"intro\": \"ace\"}}",
+		  "ace  1-6;yue2 verse 1 7-26;", "yue2 verse 1 0;", "" },
+		{ "short ones, and one without a bar", odd, "{\"semantic\": {\"verse\": \"ace\", \"fill 2\": \"ace\"}}",
+		  "yue2  1-26;", "ace verse 1 0;yue2 fill 1 15;ace fill 2 115;", "3: no codes of its own: entry 4 takes them from frame 65;" },
+		{ "labels at the end without a bar", odd + "% outro\n% end\n", "{\"semantic\": {\"verse\": \"ace\", \"outro\": \"ace\"}}",
+		  "yue2  1-28;", "ace verse 1 0;yue2 fill 1 15;", "3: no codes of its own: entry 4 takes them from frame 65;"
+		  "6: no codes of its own: the score ends at its label;7: no codes of its own: the score ends at its label;" },
+		{ "nothing but a label", head + "% outro\n", "{\"semantic\": {\"outro\": \"ace\"}}", "yue2  1-6;", "yue2  0 0;",
+		  "1: no codes of its own: the score ends at its label;" },
+		{ "no section at all", head, "{\"semantic\": {\"*\": \"ace\"}}", "yue2  1-5;", "ace  0 0;", "" },
+	};
+	for (const auto & c : cases)
+	{
+		WriterTurns t = writers_start({}, cast_of(c.writers));
+		for (size_t from = 0; from < c.score.size();)      // a token goes no further than its line's end
+		{
+			const size_t next = c.score.find('\n', from) + 1;
+			writers_read(t, c.score.substr(from, next - from));
+			from = next;
+		}
+		std::string pens, plays, notes;
+		for (const WriterTurn & w : t.turns)
+		{
+			pens += strf("%s %s%s %d-%d;", w.ace ? "ace" : "yue2", w.section.c_str(), w.section.empty() ? "" : strf(" %d", w.nth).c_str(), w.first, w.last);
+		}
+		for (const CodeTurn & k : code_turns(t.entries, t.cast, score_end(c.score)))
+		{
+			plays += strf("%s %s %d %d;", k.ace ? "ace" : "yue2", k.section.c_str(), k.nth, k.first);
+		}
+		for (size_t i = 0; i < t.entries.size(); i++)
+		{
+			notes += t.entries[i].note.empty() ? "" : strf("%zu: %s;", i + 1, t.entries[i].note.c_str());
+		}
+		check(pens == c.score_turns, strf("cast(%s): score", c.name).c_str(), pens, c.score_turns);
+		check(plays == c.code_turns, strf("cast(%s): codes", c.name).c_str(), plays, c.code_turns);
+		check(notes == c.notes, strf("cast(%s): notes", c.name).c_str(), notes, c.notes);
+	}
+
+	// What decided on something, for writers.json; and ACE that does not write its start or a section.
+	{
+		WriterTurns t = writers_start({}, cast_of("{\"score\": {\"intro\": \"ace\", \"verse 9\": \"ace\", \"verse\": \"ace\"}}"));
+		writers_refuse(t, "no");
+		const bool first = !t.ace();
+		writers_read(t, head + "% intro\n");
+		const bool again = t.ace();
+		writers_refuse(t, "no");
+		writers_read(t, "z4|\n% verse\n");
+		writers_read(t, "z4|\n% verse\nz4|\n");
+		const std::string got = strf("%zu turns, met %d %d %d, note \"%s\"", t.turns.size(), t.cast.score[0].met, t.cast.score[2].met,
+			t.cast.score[1].met, t.entries[0].note.c_str());
+		check(first && again && got == "2 turns, met 1 2 0, note \"no\"", "cast: refused turns", got, "2 turns, met 1 2 0, note \"no\"");
+	}
+
+	// A section heard 100 frames ahead of the clock moves those behind it; two short ones stay apart.
+	{
+		WriterTurns t = writers_start({}, cast_of("{\"semantic\": {\"verse\": \"ace\", \"interlude\": {\"by\": \"ace\", \"lead_frames\": 90}}}"));
+		writers_read(t, song);
+		std::vector<CodeTurn> turns = code_turns(t.entries, t.cast);      // yue2, verse 1 at 100, chorus 300, interlude 500, verse 2 550 is ACE's too
+		turns[1].heard = 0;
+		turns[1].first = 1;
+		code_turns_drift(turns, t.entries, 1);
+		const std::string got = strf("%d %d, %d %d, %d", turns[2].first, turns[2].look, turns[3].first, turns[3].look, turns[3].limit);
+		check(got == "188 250, 310 450, 1150", "code_turns_drift", got, "188 250, 310 450, 1150");
+		turns[2].heard = 200;
+		turns[2].first = 320;
+		code_turns_drift(turns, t.entries, 2);
+		check(turns[3].first == 321 && turns[3].look == 450, "code_turns_drift: in order", strf("%d", turns[3].first), "321");
+	}
+}
+
 // SPEC_ACE §3: whose turn it is, read off the score. Each step is what the writer in
 // turn wrote next, cut into tokens anywhere, and whether it loses the pen with it.
 void run_writers()
@@ -1262,7 +1397,7 @@ void run_writers()
 	{
 		const std::string song = "X:1\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\n% intro\nV: Vocal\nZ4|\nV: Ins\nZ4|\n"
 		                         "% verse\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n% bridge\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n"
-		                         "% chorus\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n";
+		                         "% chorus\nV: Vocal\nc4|c4|\nV: Ins\nZ2|\n% end\n";
 		const auto entry = [](const char * section, bool codes, int frame = -1)
 		{
 			WriterEntry e;
@@ -1282,6 +1417,9 @@ void run_writers()
 			{ "never comes, but has a frame", { entry("", true), entry("outro", false, 90) }, 500, "ace 0-89;yue2 90-499;", "|" },
 			{ "the song is over",  { entry("", true), entry("bridge", false) },           265, "ace 0-264;",
 			  "|no codes of its own: frame 265 is behind the song's end at 265" },
+			{ "a label at the end", { entry("bridge", true), entry("end", false) },       500, "yue2 0-264;ace 265-499;",
+			  "|no codes of its own: the score ends at its label" },
+			{ "a label at the end, but it has a frame", { entry("bridge", true), entry("end", false, 480) }, 500, "yue2 0-264;ace 265-479;yue2 480-499;", "|" },
 			{ "overtaken",         { entry("verse", true, 300), entry("bridge", false) }, 500, "yue2 0-499;",
 			  "no codes of its own: entry 2 takes them from frame 265|" },
 		};
@@ -1289,7 +1427,7 @@ void run_writers()
 		{
 			WriterTurns t = writers_start(c.entries);
 			writers_read(t, song);
-			std::vector<CodeTurn> turns = code_turns(t.entries);
+			std::vector<CodeTurn> turns = code_turns(t.entries, WriterCast(), score_end(song));
 			code_turns_close(turns, t.entries, turns.size() - 1, c.frames);
 			std::string got, notes;
 			for (const CodeTurn & k : turns)
@@ -1369,7 +1507,15 @@ void run_writers()
 			section_frame(rows, song, notes, 16), section_frame(rows, song, notes, 21), section_frame(rows, song, notes, 0),
 			section_frame(rows, song, notes, 99));
 		check(got == "0 200 -1 -1 -1 -1", "section_frame", got, "0 200 -1 -1 -1 -1");
+
+		// A cast's section is looked for behind the one in progress only.
+		play("% intro", 40);
+		play("% verse", 40);
+		check(section_frame(rows, song, notes, 11, 201) == 201 && section_frame(rows, song, notes, 11, 260) == 307,
+		      "section_frame from a frame on", strf("%d", section_frame(rows, song, notes, 11, 260)), "307");
 	}
+
+	run_cast();
 
 	// Where a part that has to be cut can end: whole lines, both voices equally far.
 	const std::string head = "X:1\nK:C\n% verse\nV: Vocal\n\"C\"c4|d4|\nV: Ins\nZ2|\n% bridge\n";

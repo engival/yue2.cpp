@@ -155,6 +155,7 @@ static const int    SECTIONS_MAX_NTH  = 999;
 // looked for first, and in what steps up to where after that.
 static const int    CODES_LEAD       = 12;
 static const int    CODES_LOOK       = 25;
+static const int    CODES_LOOK_NEAR  = 50;      // as CODES_LOOK, where the section before was heard
 static const int    CODES_LOOK_STEP  = 250;
 static const int    CODES_LOOK_LIMIT = 750;
 // How far from where its section is heard an entry's own "frame" goes without a word.
@@ -310,6 +311,23 @@ struct WriterEntry
 	std::string label   = "";     // the section that came, and which of that name
 	int         label_n = 0;
 	double      seconds = 0;      // where its first bar starts by the score's clock
+	int         cursor  = -1;     // of a cast: the frame at which the finished song's trace has it begin
+};
+
+// "writers" as a cast by section name (SPEC_ACE §2). Its entries are made as the score's labels come.
+struct CastKey
+{
+	std::string name;             // a label, a label and which of that name, or "*"
+	bool        ace  = false;
+	int         lead = CODES_LEAD;
+	int         met  = 0;         // the sections it decided on
+};
+
+struct WriterCast
+{
+	bool                 on = false;
+	std::vector<CastKey> score;
+	std::vector<CastKey> semantic;
 };
 
 struct Request
@@ -345,7 +363,9 @@ struct Request
 	std::string base_take;                        // an earlier render to use as the base take
 	json        ace;                              // "ace": SPEC_ACE.md §2, checked, null = absent
 	bool        has_writers = false;              // "writers": likewise
-	std::vector<WriterEntry> writers;
+	std::vector<WriterEntry> writers;             // as a list, or
+	WriterCast  cast;                             // as a cast
+	bool        writers_score = false;            // either of them says who writes the score
 	std::string id         = "song";
 
 	std::string text() const
@@ -1715,7 +1735,8 @@ struct WriterTurn
 
 struct WriterTurns
 {
-	std::vector<WriterEntry> entries;
+	std::vector<WriterEntry> entries;      // the request's, or one for every section a cast has met
+	WriterCast               cast;
 	size_t                   next = 0;     // the first entry that can still come
 	ScoreClock               clock;
 	std::string              line;         // the line being written, as far as it has come
@@ -1724,11 +1745,34 @@ struct WriterTurns
 	bool ace() const { return !turns.empty() && turns.back().ace; }
 };
 
-static WriterTurns writers_start(const std::vector<WriterEntry> & entries)
+// The key that decides on a section: "verse 2" goes before "verse", and "*" is for what no
+// other one names. nullptr = none does, and the section is YuE2's.
+static CastKey * cast_find(std::vector<CastKey> & keys, const std::string & section, int nth)
+{
+	for (const std::string & name : { section + " " + std::to_string(nth), section, std::string("*") })
+	{
+		for (CastKey & key : keys)
+		{
+			if (key.name == name) { return &key; }
+		}
+	}
+	return nullptr;
+}
+
+// Who has the start of a song, before its first section: whoever has the intro.
+static bool cast_opens(const WriterCast & cast, const std::vector<CastKey> & keys)
+{
+	std::vector<CastKey> copy  = keys;
+	const CastKey *      intro = cast.on ? cast_find(copy, "intro", 1) : nullptr;
+	return intro != nullptr && intro->ace;
+}
+
+static WriterTurns writers_start(const std::vector<WriterEntry> & entries, const WriterCast & cast = WriterCast())
 {
 	WriterTurns t;
 	t.entries = entries;
-	t.turns.push_back({ false, "", 0, 1, 0 });
+	t.cast    = cast;
+	t.turns.push_back({ cast_opens(cast, cast.score), "", 0, 1, 0 });
 	if (!entries.empty() && entries[0].section.empty())
 	{
 		t.entries[0].found = true;
@@ -1771,6 +1815,27 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 			turn.first                       = t.clock.line + 1;
 			continue;
 		}
+		if (t.cast.on && !name.empty())
+		{
+			WriterEntry     e;
+			CastKey * const pen  = cast_find(t.cast.score, name, t.clock.seen[name]);
+			CastKey * const play = cast_find(t.cast.semantic, name, t.clock.seen[name]);
+			e.section = name;
+			e.nth     = t.clock.seen[name];
+			if (pen != nullptr)
+			{
+				e.ace = pen->ace;
+				pen->met++;
+			}
+			if (play != nullptr)
+			{
+				e.codes = play->ace;
+				e.lead  = play->lead;
+				play->met++;
+			}
+			t.next = t.entries.size();      // it is taken below, as a list's is
+			t.entries.push_back(e);
+		}
 		size_t at = name.empty() ? t.entries.size() : t.next;
 		while (at < t.entries.size() && (t.entries[at].section != name || t.entries[at].nth != t.clock.seen[name]))
 		{
@@ -1810,7 +1875,10 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 // there was none. `note` is for the entry that asked for the turn.
 static void writers_refuse(WriterTurns & t, const std::string & note)
 {
-	t.entries[t.next - 1].note = note;
+	if (t.next > 0)      // else the start of a cast's score, which is no section
+	{
+		t.entries[t.next - 1].note = note;
+	}
 	if (t.turns.size() > 1)
 	{
 		t.turns.pop_back();
@@ -1869,11 +1937,25 @@ struct CodeTurn
 	int         cursor = -1;      // where the cursor's trace of the song has the section begin
 	int         heard  = -1;      // the same as measured on the way, which `first` is from
 	int         look   = -1;      // the writer before plays up to here, then `first` is measured; -1 = `first` stands
+	int         limit  = -1;      // no further than about here, if the section is not heard
 	int         ending = -1;      // YuE2's turn: the first frame at which it drew the song's end and went on
-	const char * by    = "clock"; // what `first` is from: "frame", "cursor", "clock"
+	const char * by    = "clock"; // what `first` is from: "frame", "cursor", "clock", "start"
 
 	int stop() const { return look < 0 ? first : look; }
 };
+
+// Where a score ends by its clock.
+static double score_end(const std::string & score)
+{
+	ScoreClock c;
+	for (size_t from = 0; from < score.size();)
+	{
+		const size_t end = std::min(score.find('\n', from), score.size());
+		clock_line(c, score.substr(from, end - from));
+		from = end + 1;
+	}
+	return c.seconds;
+}
 
 // Adds to what an entry has to say for itself.
 static void writer_note(WriterEntry & e, const std::string & note)
@@ -1884,10 +1966,13 @@ static void writer_note(WriterEntry & e, const std::string & note)
 // The turns of a score that is written, in order, the writers alternating, by the score's
 // clock: players run ahead of it, so Runner::place_turn measures. An entry that names its
 // frame needs no section in the score. One that would begin no later than the entry ahead of
-// it leaves that one no frames.
-static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries)
+// it leaves that one no frames. In a cast that takes a section without a bar: any other one gets
+// its frames, and the first section has the start of the song. Nor has a label at `end`, where the
+// score ends.
+static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries, const WriterCast & cast = WriterCast(),
+	double end = INFINITY)
 {
-	std::vector<CodeTurn> all = { { false, 0 } };
+	std::vector<CodeTurn> all = { { cast_opens(cast, cast.semantic), 0 } };
 	for (size_t i = 0; i < entries.size(); i++)
 	{
 		const WriterEntry & e = entries[i];
@@ -1901,6 +1986,11 @@ static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries)
 		{
 			continue;
 		}
+		if (e.frame < 0 && e.seconds >= end)
+		{
+			writer_note(entries[i], "no codes of its own: the score ends at its label");
+			continue;
+		}
 		CodeTurn t;
 		t.ace     = e.codes;
 		t.entry   = (int) i;
@@ -1910,9 +2000,16 @@ static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries)
 		t.clock   = e.found ? (int) llround(e.seconds * SEMANTIC_FPS) : -1;
 		t.first   = e.frame >= 0 ? e.frame : std::max(t.clock - SECTIONS_LEAD, 0);
 		t.by      = e.frame >= 0 ? "frame" : "clock";
+		if (cast.on && (all.back().entry < 0 || (all.size() == 1 && t.clock == 0)))
+		{
+			t.first = 0;
+			t.by    = "start";
+		} else if (cast.on && t.clock > all.back().clock) {
+			t.first = std::max(t.first, all.back().first + 1);
+		}
 		while (!all.empty() && all.back().first >= t.first)
 		{
-			if (all.back().first > 0)
+			if (cast.on ? all.back().line > 0 && all.back().ace != t.ace : all.back().first > 0)
 			{
 				writer_note(entries[(size_t) all.back().entry],
 				            strf("no codes of its own: entry %zu takes them from frame %d", i + 1, t.first));
@@ -1930,6 +2027,21 @@ static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries)
 		}
 	}
 	return out;
+}
+
+// A cast's turn `at` was heard to begin `drift` frames from where the clock has it: those behind it
+// are looked for that much from their places too. From one section to the next that moves by a second
+// at most (1613 of them: 98 % within 40 frames), while by the end of a song it can be ten.
+static void code_turns_drift(std::vector<CodeTurn> & turns, const std::vector<WriterEntry> & entries, size_t at)
+{
+	const int drift = turns[at].heard - turns[at].clock;
+	for (size_t i = at + 1; i < turns.size(); i++)
+	{
+		CodeTurn & t = turns[i];
+		t.first = std::max(t.clock + drift - entries[(size_t) t.entry].lead, turns[i - 1].first + 1);
+		t.look  = std::max(t.clock + drift + CODES_LOOK_NEAR, t.first + 1);
+		t.limit = t.clock + drift + CODES_LOOK_LIMIT;
+	}
 }
 
 // ACE has no room for codes from `frame` on, in its turn `at` or before it has begun:
@@ -1987,8 +2099,10 @@ static void code_turns_close(std::vector<CodeTurn> & turns, std::vector<WriterEn
 
 // The frame a section begins at, by the score cursor's trace (`rows`, CURSOR_COLUMNS each):
 // the first whose note is one of the section's, and so are most of the second from there on.
-// `line` = the section label's, 1-based; -1 = the section has no notes or was not played.
-static int section_frame(const std::vector<float> & rows, const std::string & score, const ScoreNotes & notes, int line)
+// `line` = the section label's, 1-based; `start` = the first frame it can be at; -1 = the section has
+// no notes or was not played.
+static int section_frame(const std::vector<float> & rows, const std::string & score, const ScoreNotes & notes, int line,
+	int start = 0)
 {
 	size_t from = 0;
 	for (int i = 0; i < line && from != std::string::npos; i++)
@@ -2016,7 +2130,7 @@ static int section_frame(const std::vector<float> & rows, const std::string & sc
 	};
 	int          held  = 0;       // frames of [f, f + span) in the section
 	int          found = -1;
-	for (int f = n - 1; f >= 0; f--)
+	for (int f = n - 1; f >= start; f--)
 	{
 		held += (int) in(f) - (f + span < n ? (int) in(f + span) : 0);
 		found = in(f) && held * 2 > span ? f : found;
@@ -2866,16 +2980,31 @@ static json json_sections(const std::vector<SectionEntry> & es)
 static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & codes, const json & ace)
 {
 	const auto at = [](int frame) { return frame < 0 ? json(nullptr) : json(frame); };
+	json cast    = json::array();
+	for (const bool pen : { true, false })
+	{
+		for (const CastKey & key : pen ? t.cast.score : t.cast.semantic)
+		{
+			cast.push_back({ { "phase", pen ? "score" : "semantic" }, { "section", key.name }, { "writer", key.ace ? "ace" : "yue2" },
+			                 { "reached", key.met > 0 }, { "sections", key.met } });
+		}
+	}
 	json entries = json::array();
 	for (const WriterEntry & e : t.entries)
 	{
 		entries.push_back({ { "section", e.section.empty() ? json(nullptr) : json(e.section) }, { "nth", e.nth },
-		                    { "score", e.ace ? "ace" : "yue2" }, { "reached", e.found },
+		                    { "score", t.turns.empty() ? json(nullptr) : json(e.ace ? "ace" : "yue2") }, { "reached", e.found },
 		                    { "line", e.found ? json(e.line) : json(nullptr) } });
 		if (!codes.empty())
 		{
 			entries.back()["semantic"] = e.codes ? "ace" : "yue2";
-			entries.back()["frame"]    = at(e.frame);
+			if (t.cast.on)
+			{
+				entries.back()["clock_frame"]  = (int) llround(e.seconds * SEMANTIC_FPS);
+				entries.back()["cursor_frame"] = at(e.cursor);
+			} else {
+				entries.back()["frame"] = at(e.frame);
+			}
 		}
 		if (!e.note.empty())
 		{
@@ -2891,6 +3020,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		                  { "first_line", w.first }, { "last_line", w.last } });
 	}
 	json out = { { "entries", entries }, { "turns", turns } };
+	if (t.cast.on)
+	{
+		out["cast"] = cast;
+	}
 	if (!codes.empty())
 	{
 		json spans = json::array();
@@ -3831,12 +3964,74 @@ static std::string parse_ace(const json & v, AceJob & job)
 	return "";
 }
 
-// "writers" (SPEC_ACE §2). A missing "score" leaves the pen where it was.
+// "writers" as an object: { "score": { "intro": "ace", "*": "yue2" }, "semantic": { "verse": "ace" } }.
+static std::string parse_cast(const json & v, WriterCast & out)
+{
+	if (v.empty())
+	{
+		return "needs a \"score\" or a \"semantic\"";
+	}
+	const auto writer = [](const json & value) { return value == "yue2" || value == "ace"; };
+	for (auto phase = v.begin(); phase != v.end(); ++phase)
+	{
+		const bool pen = phase.key() == "score";
+		if (!pen && phase.key() != "semantic")
+		{
+			return strf("unknown key \"%s\" (score, semantic)", phase.key().c_str());
+		}
+		if (!phase.value().is_object())
+		{
+			return strf("\"%s\" must be an object: a section's name and who has it, \"yue2\" or \"ace\"", phase.key().c_str());
+		}
+		for (auto it = phase.value().begin(); it != phase.value().end(); ++it)
+		{
+			const std::string where = strf("\"%s\", \"%s\"", phase.key().c_str(), it.key().c_str());
+			const json &      value = it.value();
+			CastKey           key;
+			key.name = it.key();
+			if (key.name.empty())
+			{
+				return where + ": a key is a label name, as the score writes it after the \"% \"";
+			}
+			if (!pen && value.is_object())
+			{
+				for (auto field = value.begin(); field != value.end(); ++field)
+				{
+					if (field.key() != "by" && field.key() != "lead_frames")
+					{
+						return strf("%s: unknown key \"%s\" (by, lead_frames)", where.c_str(), field.key().c_str());
+					}
+				}
+				if (!value.contains("by") || !writer(value["by"]))
+				{
+					return where + ": \"by\" must be \"yue2\" or \"ace\"";
+				}
+				const json lead = value.value("lead_frames", json(CODES_LEAD));
+				if (!lead.is_number_integer() || lead.get<long long>() < 0 || lead.get<long long>() > SECTIONS_MAX_LEAD)
+				{
+					return strf("%s: \"lead_frames\" must be an integer in [0, %d]", where.c_str(), SECTIONS_MAX_LEAD);
+				}
+				key.lead = lead.get<int>();
+				key.ace  = value["by"] == "ace";
+			} else if (writer(value)) {
+				key.ace = value == "ace";
+			} else {
+				return where + (pen ? " must be \"yue2\" or \"ace\""
+				                    : " must be \"yue2\", \"ace\" or { \"by\": ..., \"lead_frames\": ... }");
+			}
+			(pen ? out.score : out.semantic).push_back(key);
+		}
+	}
+	out.on = true;
+	return "";
+}
+
+// "writers" as a list (SPEC_ACE §2). A missing "score" leaves the pen where it was.
 static std::string parse_writers(const json & v, std::vector<WriterEntry> & out)
 {
 	if (!v.is_array() || v.empty())
 	{
-		return "must be a non-empty list of entries";
+		return "must be a non-empty list of entries, or an object with a cast for \"score\" and \"semantic\"";
 	}
 	for (size_t i = 0; i < v.size(); i++)
 	{
@@ -3928,13 +4123,18 @@ static std::string parse_writers(const json & v, std::vector<WriterEntry> & out)
 }
 
 // Whether ACE has a turn to hope for: at the codes, and at anything.
+static bool cast_ace(const std::vector<CastKey> & keys)
+{
+	return std::any_of(keys.begin(), keys.end(), [](const CastKey & key) { return key.ace; });
+}
 static bool codes_want_ace(const Request & r)
 {
-	return std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.codes; });
+	return cast_ace(r.cast.semantic) || std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.codes; });
 }
 static bool writers_want_ace(const Request & r)
 {
-	return codes_want_ace(r) || std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.ace; });
+	return codes_want_ace(r) || cast_ace(r.cast.score) ||
+	       std::any_of(r.writers.begin(), r.writers.end(), [](const WriterEntry & e) { return e.ace; });
 }
 
 // What ACE is asked to write for a request that parsed: the request's own fields,
@@ -4151,12 +4351,15 @@ static std::string parse_request_json(const json & root, const std::string & whe
 	}
 	if (root.contains("writers") && !root["writers"].is_null())
 	{
-		const std::string err = parse_writers(root["writers"], req.writers);
+		const json &      writers = root["writers"];
+		const std::string err     = writers.is_object() ? parse_cast(writers, req.cast) : parse_writers(writers, req.writers);
 		if (!err.empty())
 		{
 			return strf("%s: \"writers\": %s", path, err.c_str());
 		}
-		req.has_writers = true;
+		req.has_writers   = true;
+		req.writers_score = req.cast.on ? writers.contains("score")
+		                    : std::any_of(writers.begin(), writers.end(), [](const json & e) { return e.contains("score"); });
 	}
 	if (root.contains("ace") && !root["ace"].is_null())
 	{
@@ -4315,11 +4518,12 @@ static std::string validate_request(const Request & r)
 	if (r.has_writers)
 	{
 		const std::pair<bool, const char *> refused[] = {
-			{ r.has_abc,       "\"abc\": the score is given, so nobody writes one" },
+			{ r.has_abc && r.writers_score, "\"abc\" and a \"score\": the score is given, so nobody writes one. \"semantic\" is" },
 			{ r.has_tpl,       "\"abc_template\": the template says who writes what" },
 			{ score_guided(r), "\"cfg_score\": the score's guidance would have to follow every turn" },
 			{ r.has_handover,  "\"handover\": every take of one sings the base take's score" },
 			{ r.cot != "full", "\"cot\" other than full: ACE writes a melody and its accompaniment" },
+			{ r.has_keep,      "\"semantic_keep\": the kept codes are nobody's turn" },
 		};
 		for (const std::pair<bool, const char *> & no : refused)
 		{
@@ -4328,10 +4532,10 @@ static std::string validate_request(const Request & r)
 				return strf("\"writers\" is not supported with %s", no.second);
 			}
 		}
-		if (codes_want_ace(r) && (r.has_guidance || cfg_scalar(r) != 1.0 || r.has_keep))
+		if (codes_want_ace(r) && (r.has_guidance || cfg_scalar(r) != 1.0))
 		{
-			return strf("\"semantic\": \"ace\" in \"writers\" is not supported with %s", r.has_guidance ? "\"guidance\""
-			            : r.has_keep ? "\"semantic_keep\"" : "a \"cfg_scale\" other than 1");
+			return strf("\"semantic\": \"ace\" in \"writers\" is not supported with %s",
+			            r.has_guidance ? "\"guidance\"" : "a \"cfg_scale\" other than 1");
 		}
 		for (size_t i = 0; i < r.writers.size(); i++)
 		{
@@ -5319,6 +5523,7 @@ struct Runner
 	std::string ace_begin(JobState & js, const std::string & opening);
 	// SPEC_ACE §4: ACE's turn at the codes, its room for them known after the first.
 	void        code_turn_due(Seq & q);
+	void        codes_cast(JobState & js);
 	bool        place_turn(Seq & q, CodeTurn & next);
 	std::vector<llama_token> song_tokens(const Seq & q, size_t codes) const;
 	void        ace_codes(Seq & q, const std::vector<llama_token> & unfed);
@@ -6242,6 +6447,40 @@ void Runner::semantic_done(Seq & q, bool closed)
 	finish_job(q);
 }
 
+// The score is there: whose turn it is at the codes, and which places are to be measured.
+void Runner::codes_cast(JobState & js)
+{
+	if ((!codes_want_ace(js.req) && js.req.cast.semantic.empty()) || !js.runaway.trigger.empty())
+	{
+		return;
+	}
+	js.codes = code_turns(js.writers.entries, js.writers.cast, score_end(js.abc_text));
+	std::string by_clock;      // the places that cannot be measured
+	for (size_t i = 1; i < js.codes.size(); i++)
+	{
+		// The cuts of a guided song's branches are at the frames they are at.
+		CodeTurn & turn = js.codes[i];
+		if (turn.clock < 0 || std::string(turn.by) != "clock")
+		{
+			continue;
+		}
+		turn.limit = turn.clock + CODES_LOOK_LIMIT;
+		if (cursor != nullptr && !is_guided(js.req))
+		{
+			turn.look = turn.clock + CODES_LOOK;
+		} else {
+			by_clock += strf("%s%% %s %d", by_clock.empty() ? "" : ", ", turn.section.c_str(), turn.nth);
+		}
+	}
+	if (!by_clock.empty())
+	{
+		status_clear();
+		fprintf(stderr, "%swarning: \"writers\": the codes change hands by the score's clock, which players run ahead of, "
+		        "at %s: %s. %s\n", js.tag.c_str(), by_clock.c_str(), cursor == nullptr ? "there is no cursor trace" : "the song is guided",
+		        js.writers.cast.on ? "In a list of entries a \"frame\" can set the place" : "\"frame\" sets the place");
+	}
+}
+
 // The score is written, `history` holds it: on to the semantic phase. `closed` says
 // that its writer ended it, `unfed` which of its last tokens the slot has not read.
 void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & unfed)
@@ -6290,24 +6529,7 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 
 	if (js.req.has_writers)
 	{
-		if (codes_want_ace(js.req) && js.runaway.trigger.empty())
-		{
-			js.codes = code_turns(js.writers.entries);
-			for (size_t i = 1; i < js.codes.size(); i++)
-			{
-				// The cuts of a guided song's branches are at the frames they are at.
-				const bool by_clock = js.codes[i].clock >= 0 && std::string(js.codes[i].by) == "clock";
-				const bool measured = by_clock && cursor != nullptr && !is_guided(js.req);
-				js.codes[i].look = measured ? js.codes[i].clock + CODES_LOOK : -1;
-				if (by_clock && !measured)
-				{
-					status_clear();
-					fprintf(stderr, "%swarning: \"writers\": the codes change hands at %% %s %d by the score's clock, which "
-					        "players run ahead of: %s. \"frame\" sets the place\n", js.tag.c_str(), js.codes[i].section.c_str(),
-					        js.codes[i].nth, cursor == nullptr ? "there is no cursor trace" : "the song is guided");
-				}
-			}
-		}
+		codes_cast(js);
 		ace_done(js);
 	}
 
@@ -7060,7 +7282,7 @@ void Runner::enter(Seq & q, int job)
 		js.st_abc.prefix_tokens = (int) js.prefix_abc.size();
 		if (js.req.has_writers)
 		{
-			js.writers = writers_start(js.req.writers);
+			js.writers = writers_start(js.req.writers, js.req.cast);
 		}
 		if (js.is_template)
 		{
@@ -7097,6 +7319,20 @@ void Runner::enter(Seq & q, int job)
 		return;
 	}
 	guidance_enter(q);
+	if (js.req.has_writers)
+	{
+		// Read as if YuE2 had written it, then nobody has.
+		js.writers = writers_start(js.req.writers, js.req.cast);
+		writers_read(js.writers, js.abc_text + "\n");
+		js.writers.turns.clear();
+		codes_cast(js);
+		ace_done(js);
+		if (!js.codes.empty() && js.codes[0].ace)
+		{
+			ace_codes(q, js.prefix_sem);
+			return;
+		}
+	}
 	feed(q, js.prefix_sem, js.prefix_sem.size(), "semantic");
 }
 
@@ -7485,10 +7721,13 @@ bool Runner::place_turn(Seq & q, CodeTurn & next)
 	JobState &         js = (*states)[q.job];
 	std::vector<float> rows;
 	const std::string  why   = cursor_replay(q, rows);
-	const int          found = why.empty() ? section_frame(rows, cursor->score(), cursor->notes(), next.line) : -1;
+	// A cast's sections come in the order of the score: not before the one in progress.
+	const bool         cast  = js.writers.cast.on;
+	const int          found = why.empty() ? section_frame(rows, cursor->score(), cursor->notes(), next.line,
+		cast ? js.codes[js.code_turn].first : 0) : -1;
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
 	q.pos = 0;
-	if (why.empty() && found < 0 && next.look < next.clock + CODES_LOOK_LIMIT && (int) q.history.size() < s_sem.max_tokens - 1)
+	if (why.empty() && found < 0 && next.look < next.limit && (int) q.history.size() < s_sem.max_tokens - 1)
 	{
 		next.look += CODES_LOOK_STEP;
 		return false;
@@ -7502,6 +7741,10 @@ bool Runner::place_turn(Seq & q, CodeTurn & next)
 	}
 	// The turn in progress keeps a frame at least.
 	next.first = std::max(next.first, js.codes[js.code_turn].first + 1);
+	if (cast && found >= 0)
+	{
+		code_turns_drift(js.codes, js.writers.entries, js.code_turn + 1);
+	}
 	q.history.resize(std::min(q.history.size(), (size_t) next.first));
 	if (js.codes[js.code_turn].ending >= (int) q.history.size())
 	{
@@ -7738,8 +7981,22 @@ void Runner::ace_done(JobState & js)
 	{
 		turns.pop_back();      // a section line that also was the score's last
 	}
-	turns.back().last = lines;
+	if (!turns.empty())        // else the request gave the score
+	{
+		turns.back().last = lines;
+	}
 
+	for (const std::vector<CastKey> * keys : { &js.writers.cast.score, &js.writers.cast.semantic })
+	{
+		for (const CastKey & key : *keys)
+		{
+			if (key.met == 0 && key.name != "*")
+			{
+				fprintf(stderr, "%swarning: \"writers\": \"%s\" in \"%s\" is no section of this score\n", js.tag.c_str(),
+				        key.name.c_str(), keys == &js.writers.cast.score ? "score" : "semantic");
+			}
+		}
+	}
 	for (const WriterEntry & e : js.writers.entries)
 	{
 		if (!e.found && e.note.empty())
@@ -8308,10 +8565,18 @@ void Runner::cursor_trace(Seq & q)
 		return;
 	}
 
-	// Where the players had the sections at which the codes changed hands (SPEC_ACE §4).
+	// Where the players had the sections at which the codes changed hands (SPEC_ACE §4), of a cast
+	// every section.
+	std::vector<WriterEntry> & entries = js.writers.entries;
+	for (size_t i = 0, start = 0; i < entries.size() && js.writers.cast.on; i++)
+	{
+		entries[i].cursor = section_frame(rows, cursor->score(), cursor->notes(), entries[i].line, (int) start);
+		start             = entries[i].cursor < 0 ? start : (size_t) entries[i].cursor;
+	}
 	for (CodeTurn & t : js.codes)
 	{
-		t.cursor = section_frame(rows, cursor->score(), cursor->notes(), t.line);
+		t.cursor = js.writers.cast.on && t.entry >= 0 ? entries[(size_t) t.entry].cursor
+		           : section_frame(rows, cursor->score(), cursor->notes(), t.line);
 		if (t.cursor >= 0)
 		{
 			printf("%scursor:   %% %s %d begins at frame %d; the score has it at %d, and %s from %d on\n", js.tag.c_str(),

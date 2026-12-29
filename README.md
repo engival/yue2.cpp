@@ -133,7 +133,7 @@ combine:
 | `sections` | tag swaps at named score sections |
 | `handover`, `base_take` | pass the song from one style's take to another's at a cut |
 | `semantic_keep` | keep the first N frames of an earlier render |
-| `writers` | YuE2 and ACE Music's model take turns at the score, and at the audio codes, section by section ("Write the score in turns", "Play the song in turns") |
+| `writers` | YuE2 and ACE Music's model take turns at the score, and at the audio codes, section by section ("Write the score in turns", "Play the song in turns", "Cast the sections by name") |
 | `ace` | what ACE Music's model is asked, for `writers` and `yue2 ace-score` ("Let ACE Music write the score") |
 
 **Lyrics and scores from files.** `"lyrics_file"`, `"abc_file"` and
@@ -1038,8 +1038,8 @@ build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash
 - An error in ACE's turn ends that song only, with `--continue-on-error`. A damaged GGUF ends the program from
   within ACE's loader.
 
-Not with `abc`, `abc_template`, `cfg_score`, `handover`, `cot` other than `full`, `--draft` or
-several songs side by side.
+Not with `abc` (but see "Cast the sections by name"), `abc_template`, `cfg_score`, `handover`, `semantic_keep`, `cot` other than
+`full`, `--draft` or several songs side by side.
 
 ### Play the song in turns (`"semantic"` in `writers`)
 
@@ -1065,13 +1065,56 @@ This is for a section whose playing you want from ACE as well, here the intro.
   A seam that sounds wrong: listen, then set `frame` or `lead_frames`.
 - With every section ACE's the codes are those of ACE Music's own program. YuE2's codes up to the first change are those it writes
   alone.
+- A label at the very end of the score, with no bar behind it, gets no codes; `writers.json` has a note.
 - No model ends the song before the last change. When YuE2 wants to, it plays on, with a warning, and
   `wanted_end_frame` in `writers.json` says from where.
 - When ACE has no room for the score or for more codes, YuE2 plays on, with a warning.
 - `sections` go on applying to YuE2's frames. Together with a section guided against another (`against`)
   the bar count places the change.
 
-Not with `guidance`, `cfg_scale` other than 1 or `semantic_keep`.
+Not with `guidance` or `cfg_scale` other than 1.
+
+### Cast the sections by name
+
+The list names single places, but nobody knows a song's sections before its score is written: YuE2 repeats verses and
+adds interludes. `writers` can also be an object that says for each phase who has the sections of a name:
+
+```json
+{ "style": "…", "lyrics": "…", "writers": {
+  "score":    { "intro": "ace", "*": "yue2" },
+  "semantic": { "intro": "yue2", "verse": "ace", "chorus": "yue2", "bridge": "yue2", "*": "yue2" }
+} }
+```
+
+ACE opens the score and YuE2 writes the rest; YuE2 plays the opening, ACE every verse, YuE2 every chorus.
+
+- A key is a label as the score writes it (`% verse`) and means every section of that name. `"verse 2"` is the second one
+  only and goes before `"verse"`. `"*"` is every section no other key names, YuE2's unless you say so (in the list it is the
+  next section). The order of the keys means nothing. A phase you leave out is YuE2's.
+- Whoever has `intro` (else `*`) begins the score, header included, whatever its first section turns out to be. The
+  first codes are the first section's.
+- In `semantic` a value can be `{ "by": "ace", "lead_frames": 0 }`. It has no effect on the song's first section, nor on one whose
+  neighbour before it has the same player: nothing changes hands there. For a `frame`, use the list.
+- **Where the codes change hands** is measured as with the list, but each section is expected as far ahead of its bar as the one
+  before it was. That is also the place, with a warning, when the cursor doesn't find it (the list: 35 frames before the bar).
+- `writers.json` lists every section of the score under `entries`: who has it and, if `semantic` was cast, its bar by the score
+  (`clock_frame`) and where it is heard (`cursor_frame`, once the cursor trace is made). `turns` and `codes` are as with the list. `cast` has your keys and how many sections each one met; one
+  that met none is a warning.
+- **What the changes cost.** On an RX 7900 XTX the codes of a song of 4:20 with ten changes took 63 s, against 32 s with YuE2 alone. ACE draws its
+  codes at about half of YuE2's speed; at every change what was played past it is thrown away (two to four seconds of the song), and a
+  model that comes back reads the song so far. An ACE turn of two seconds of music takes 2.6 s.
+
+**The same score, another cast.** With the score given in `abc`, `writers` casts the codes alone (list or object, no
+`score` in it). Take the `score.abc` of a song you like and render it twice, here with the bridge the other way round:
+
+```json
+{ "style": "…", "lyrics": "…", "abc": "…", "writers": { "semantic": { "verse": "ace", "bridge": "ace" } } }
+```
+
+With the same seed, on the same card, each in a run of its own (not as two jobs of a batch), the two renders have the same codes
+up to the first turn that only one of them has: compare `writer` and `first_frame` under `codes` in the two `writers.json`. Casts that
+open with different players differ from the first frame on. From there on everything can differ, not that section alone. (Neither has the codes of the render the score came from.) ACE plays by a plan, which it writes anew for a given score; to keep an earlier render's, put its
+`ace_plan.yaml` into `ace.plan`.
 
 ## Flow-match the semantic tokens into a latent (`yue2-nar`)
 
