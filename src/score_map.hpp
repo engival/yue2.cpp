@@ -53,3 +53,13 @@ std::vector<LyricSection> lyric_sections(const LyricWords & w);
 // Fills in the place of every section that is sung.
 void place_sections(std::vector<LyricSection> & sections, const ScoreWords & words, const SungNotes & sung,
 	const std::string & score, const ScoreNotes & notes, const LyricWords & w);
+
+struct ScoreMap
+{
+	SungNotes                 sung;       // empty: no Vocal notes or no words, nothing to map
+	ScoreWords                words;
+	std::vector<LyricSection> sections;
+};
+
+// All of the above, from the cursor's last replay.
+ScoreMap score_map(const LyricCursor & c, const LyricWords & w);

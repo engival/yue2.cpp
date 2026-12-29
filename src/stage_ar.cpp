@@ -5231,20 +5231,15 @@ static std::string cursor_write(const std::string & dir, const std::vector<float
 	return write_file(dir + "/cursor_map.json", dump_py(m));
 }
 
-// score_map.json: the word of every sung note, and where in the score each section of the
+// score_map.json, or another `file`: the word of every sung note, and where in the score each section of the
 // lyrics begins (score_map.hpp). Notes, words and lines are numbered as in cursor_map.json.
 // Returns an error, empty when written or when there is nothing to map.
-static std::string score_map_write(const std::string & dir, const std::string & tag, const LyricWords & w, const LyricCursor & c)
+static std::string score_map_write(const std::string & file, const std::string & tag, const LyricWords & w, const ScoreMap & map)
 {
-	const SungNotes sung = sung_notes(c.score(), c.notes());
-	if (sung.note.empty() || w.words.empty())
+	if (map.sung.note.empty())
 	{
 		return "";
 	}
-	const ScoreWords          words    = score_words(c.looked(sung.note, w), sung, w);
-	std::vector<LyricSection> sections = lyric_sections(w);
-	place_sections(sections, words, sung, c.score(), c.notes(), w);
-
 	const auto thousandths = [](float x)
 	{
 		return std::round((double) x * 1000) / 1000;
@@ -5253,17 +5248,17 @@ static std::string score_map_write(const std::string & dir, const std::string & 
 	json places = json::array();
 	int  placed = 0;
 	int  unsure = 0;
-	for (size_t k = 0; k < sung.note.size(); k++)
+	for (size_t k = 0; k < map.sung.note.size(); k++)
 	{
-		notes.push_back(json::array({ sung.note[k], words.word[k], w.word_line[(size_t) words.word[k]], thousandths(words.confidence[k]) }));
+		notes.push_back(json::array({ map.sung.note[k], map.words.word[k], w.word_line[(size_t) map.words.word[k]], thousandths(map.words.confidence[k]) }));
 	}
-	for (const LyricSection & s : sections)
+	for (const LyricSection & s : map.sections)
 	{
 		json e = json::object();
 		e["tag"]  = s.tag;
 		e["nth"]  = s.nth;
 		e["line"] = s.line < 0 ? json(nullptr) : json(s.line);
-		e["note"] = s.sung < 0 ? json(nullptr) : json(sung.note[(size_t) s.sung]);
+		e["note"] = s.sung < 0 ? json(nullptr) : json(map.sung.note[(size_t) s.sung]);
 		if (s.sung >= 0)
 		{
 			placed++;
@@ -5281,8 +5276,8 @@ static std::string score_map_write(const std::string & dir, const std::string & 
 	m["notes"]    = notes;
 	m["sections"] = places;
 	printf("%sscore map: words for %zu sung notes; %d of %zu lyric sections found in the score%s\n", tag.c_str(),
-	       sung.note.size(), placed, sections.size(), unsure == 0 ? "" : strf(", %d of them doubtful", unsure).c_str());
-	return write_file(dir + "/score_map.json", dump_py(m));
+	       map.sung.note.size(), placed, map.sections.size(), unsure == 0 ? "" : strf(", %d of them doubtful", unsure).c_str());
+	return write_file(file, dump_py(m));
 }
 
 // The shared decode loop: one llama_decode per step carrying one token for each
@@ -5450,6 +5445,9 @@ struct Runner
 	void          cursor_show(Seq & q);
 	void          cursor_trace(Seq & q);
 	std::string   cursor_replay(Seq & q, std::vector<float> & rows);
+	std::string   cursor_replay(Seq & q, const std::vector<llama_token> & feed, int first, std::vector<float> & rows);
+	std::string   score_map_now(Seq & q, ScoreMap & out);
+	void          score_map_test(Seq & q);
 
 	void        run();
 };
@@ -6420,6 +6418,7 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 	}
 
 	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
+	score_map_test(q);
 
 	// Whatever step 0 is guided against goes in before the bridge, so that the
 	// primary's decode is the last one and its logits are live (§4.3). A
@@ -7056,6 +7055,7 @@ void Runner::template_done(Seq & q)
 	q.t_phase0 = now_seconds();
 
 	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
+	score_map_test(q);
 	feed(q, js.prefix_sem, js.prefix_sem.size(), "semantic");
 }
 
@@ -7147,6 +7147,7 @@ void Runner::enter(Seq & q, int job)
 		printf("%sabc:      %zu externally provided tokens\n", js.tag.c_str(), js.abc_ids.size());
 	}
 	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
+	score_map_test(q);
 	if (!js.keep_codes.empty())
 	{
 		keep_enter(q);
@@ -8305,10 +8306,15 @@ void Runner::cursor_show(Seq & q)
 // slot, as far as the heads' layers: the slot is only good for clearing afterwards.
 std::string Runner::cursor_replay(Seq & q, std::vector<float> & rows)
 {
-	const JobState &         js   = (*states)[q.job];
-	std::vector<llama_token> feed = js.prefix_sem;
-	std::string              why;
+	std::vector<llama_token> feed = (*states)[q.job].prefix_sem;
 	feed.insert(feed.end(), q.history.begin(), q.history.end());
+	return cursor_replay(q, feed, (int) (feed.size() - q.history.size()), rows);
+}
+
+// The same for any tokens, with a row for each from position `first` on.
+std::string Runner::cursor_replay(Seq & q, const std::vector<llama_token> & feed, int first, std::vector<float> & rows)
+{
+	std::string why;
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
 	for (size_t at = 0; at < feed.size() && why.empty();)
 	{
@@ -8324,11 +8330,76 @@ std::string Runner::cursor_replay(Seq & q, std::vector<float> & rows)
 		why = ret != 0 ? strf("llama_decode returned %d", ret) : cursor->broken();
 		if (why.empty())
 		{
-			cursor->read_trace((int) js.prefix_sem.size(), js.words, rows);
+			cursor->read_trace(first, (*states)[q.job].words, rows);
 		}
 		at += n;
 	}
 	return why;
+}
+
+// The score map of a song whose score is finished (js.abc_ids) and whose codes are still to
+// come: score_map.json's, made in memory. Returns an error, empty when made; the map of a song with
+// nothing to map is empty. The slot is saved, used for the replay and put back byte for byte: a prefix
+// fed again would not do, because a score written token by token leaves other rounding behind than the
+// same tokens in one batch. The logits of the last decode are gone, so call it where the next thing
+// is a feed. It needs the cursor, which run() has only for a job that writes a trace.
+std::string Runner::score_map_now(Seq & q, ScoreMap & out)
+{
+	const JobState & js = (*states)[q.job];
+	out = ScoreMap();
+	if (cursor == nullptr)
+	{
+		return "there is no cursor trace";
+	}
+	if (js.abc_ids.empty())
+	{
+		return "";
+	}
+	std::vector<uint8_t> kept;
+	if (llama_memory_seq_pos_max(mem, q.slot) >= 0)
+	{
+		kept.resize(llama_state_seq_get_size(ctx, q.slot));
+		if (kept.empty() || llama_state_seq_get_data(ctx, kept.data(), kept.size(), q.slot) != kept.size())
+		{
+			return "the song's cache could not be saved";
+		}
+	}
+	const std::vector<llama_token> prefix = semantic_prefix(js.prefix_abc, js.abc_ids);
+	std::vector<float>             rows;
+	const std::string              why = cursor_replay(q, prefix, (int) prefix.size() - 1, rows);
+	if (why.empty())
+	{
+		out = score_map(*cursor, js.words);
+	}
+	llama_memory_seq_rm(mem, q.slot, -1, -1);
+	if (!kept.empty() && llama_state_seq_set_data(ctx, kept.data(), kept.size(), q.slot) != kept.size())
+	{
+		die("%sthe song's cache could not be put back after the score map", js.tag.c_str());
+	}
+	return why;
+}
+
+// YUE2_TEST_SCORE_MAP=1, for tests: makes the map before the first code of every song and
+// writes it as score_map_now.json. The codes must not change.
+void Runner::score_map_test(Seq & q)
+{
+	const JobState &    js  = (*states)[q.job];
+	const std::string & dir = (*jobs)[q.job].artifacts;
+	if (getenv("YUE2_TEST_SCORE_MAP") == nullptr || dir.empty())
+	{
+		return;
+	}
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	const double t0 = now_seconds();
+	ScoreMap     map;
+	std::string  why = score_map_now(q, map);
+	printf("%sscore map: made before the first code in %.2f s\n", js.tag.c_str(), now_seconds() - t0);
+	why = why.empty() ? score_map_write(dir + "/score_map_now.json", js.tag, js.words, map) : why;
+	if (!why.empty())
+	{
+		fprintf(stderr, "%swarning: no score map before the first code: %s\n", js.tag.c_str(), why.c_str());
+	}
 }
 
 // The finished song's cursor_trace.npy, cursor_map.json and score_map.json: its prefix and codes
@@ -8357,7 +8428,7 @@ void Runner::cursor_trace(Seq & q)
 		fprintf(stderr, "%swarning: no cursor trace: %s\n", js.tag.c_str(), why.c_str());
 		return;
 	}
-	why = score_map_write(dir, js.tag, js.words, *cursor);
+	why = score_map_write(dir + "/score_map.json", js.tag, js.words, score_map(*cursor, js.words));
 	if (!why.empty())
 	{
 		fprintf(stderr, "%swarning: no score map: %s\n", js.tag.c_str(), why.c_str());

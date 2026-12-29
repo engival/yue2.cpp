@@ -393,3 +393,17 @@ void place_sections(std::vector<LyricSection> & sections, const ScoreWords & wor
 		}
 	}
 }
+
+ScoreMap score_map(const LyricCursor & c, const LyricWords & w)
+{
+	ScoreMap m;
+	m.sung = sung_notes(c.score(), c.notes());
+	if (m.sung.note.empty() || w.words.empty())
+	{
+		return ScoreMap();
+	}
+	m.words    = score_words(c.looked(m.sung.note, w), m.sung, w);
+	m.sections = lyric_sections(w);
+	place_sections(m.sections, m.words, m.sung, c.score(), c.notes(), w);
+	return m;
+}

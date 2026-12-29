@@ -109,6 +109,22 @@ trace as such: `master` with `--parallel 1` gives other codes there when only th
 the jobs changes. Repeats of the same run agree. The live display's difference on the AMD is
 the graph split at layer 14; why that changes the rounding was not looked into.
 
+## The score map before the first code
+
+`Runner::score_map_now(q, map)` makes the map as soon as the score is finished (`js.abc_ids`), for
+code that has to know where a lyric section is before the codes are sampled. Nothing calls it
+unless asked. It saves the song's slot, replays the prefix there and puts the slot back byte for byte. The logits
+of the last decode are lost: the next thing has to be a feed. It returns an error text; without a job
+that writes a trace that is "there is no cursor trace".
+
+`YUE2_TEST_SCORE_MAP=1` calls it for every song and writes `score_map_now.json`. With and without it, Arc:
+
+- 25 songs, all codes, traces and maps byte-identical: YuE2's own score, a given one, `cfg_score`, `sections`
+  (own and given score), templates (holes, opening), `semantic_keep`, `cot` off, no words, `--parallel 4`, and the
+  14 YuE2 runs of `tests/ace_turns.py`. Also two songs with `--draft`.
+- `score_map_now.json` = `score_map.json` in every word, place and confidence (23 songs with a map).
+- 0.23 to 0.95 s a song, with two or three other runs on the card.
+
 ## Limits
 
 - The path always gives a note some word: singing that is not in the lyrics shows only as a low
