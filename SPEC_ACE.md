@@ -65,8 +65,21 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   turn is tokenized by it and fed.
 - Either model ending the score ends it. An entry whose section never came is a
   warning on stderr and in `result.json`, not an error.
-- `score_key` / `score_tempo` with ACE opening: they also go into its plan
-  (`keyscale`, `bpm`).
+- **ACE does not obey its plan** (milestone 1: D minor in the plan, `K:D` in the
+  score). `score_key` / `score_tempo` with ACE opening go into its plan and are also
+  forced: its header is cut at the `K:` / `Q:` line, as YuE2's is, and the asked value
+  is appended. A `Q:` or `K:` it did not write is still added.
+- **YuE2 opening:** ACE's plan is written at its first turn, not before, and is given
+  the key, tempo and metre of the score so far (`lm_score_metas`), so that plan and
+  score agree when it comes in. A given `ace.plan` that disagrees with them is a
+  warning, not an error: the score is not known when the request is read.
+- A handover may come with blank lines glued to the section line (one token of ACE's can
+  hold several newlines). They stay, and the other model is fed them.
+- A model's own token history is kept as it wrote it. Only the other model's lines are
+  tokenized anew.
+- One song at a time: `writers` in a batch of several lanes is an error until needed.
+- ACE's load failures call `exit(1)` in vendored code: the file's tensors are checked
+  against what the loader wants before it runs, or the limit is stated in README.
 - Bar repairs, runaway stop and header checks apply to YuE2's lines as today. A
   score with no sung note is reported: ACE then speaks the words.
 - `score.abc` is one plain score. `result.json` gets a `writers` block: who wrote
@@ -94,8 +107,8 @@ those of SPEC_GUIDANCE. Details when milestone 3 has been heard.
 | | What | Accept when |
 |---|---|---|
 | 1 | Vendored model, `ace_writer`, `yue2 ace-score --request R.json --artifacts DIR`: ACE writes plan + score alone | token-identical plan and score to acemusic.cpp's `am-synth` with `"music": false`, same ggml, same device, same seed, 3 requests; every existing test unchanged; a build with `-DYUE2_ACE=OFF` works |
-| 2 | `writers` with `score`, both directions | no `writers`: bit-identical. ACE's part of a mixed score identical to ACE alone up to the handover. A handover and back gives a score that parses, with no bar lost at the seams |
-| 3 | `semantic` in `writers` | codes ACE writes from a history equal those of a fresh prefill of the same history |
+| 2 | `writers` with `score`, both directions | no `writers`: bit-identical. ACE's part of a mixed score identical to ACE alone up to the handover (YuE2's likewise). `writers` that give every section to YuE2 = no `writers`; every section to ACE = `ace-score`. A handover and back gives a score that parses, with no bar lost at the seams and voices, `L:` and key unchanged across them |
+| 3 | `semantic` in `writers` | codes ACE writes from a history equal those of a fresh prefill of the same history fed in the same order (another order moves ACE's logits by up to 0.07) |
 | 4 | Blend | `w = 0` bit-identical to YuE2 alone |
 
 Memory: both models fit a 24 GB card together (2.3 GB Q8 + 3.9 GB BF16). ACE's is
