@@ -1,0 +1,102 @@
+# SPEC_ACE — a second writer: ACE Music's language model beside YuE2's
+
+ACE Music V1 Flash and YuE2 write the same two things: a score in the same ABC
+dialect (`V: Vocal` / `V: Ins`, `% verse` section comments, chord symbols) and
+codes from the same 32,768-entry codebook at 25 Hz. So one can take over from the
+other. YuE2's NAR and VAE render whatever codes come out; ACE's own renderer is
+not used and not ported.
+
+Opt-in. A request without `writers` is bit-identical to before and loads nothing.
+
+## 1. The model
+
+- GGUF `acemusic-lm`: Qwen3.5-2B, 24 layers. Layers 0-7 once, 8-15 twice with a
+  loop boundary before each visit, 16-23 once. Three layers of four are gated
+  delta networks (recurrent state), the fourth is attention.
+- libllama has the layers but not the loop. We vendor the language-model headers
+  of acemusic.cpp (MIT; the loop is adapted from ACE-Music's Apache-2.0 code)
+  under `src/ace/`, unmodified where possible, with upstream's commit, both
+  licences and a NOTICE.md entry. They need only ggml.
+- One translation unit, `src/ace_writer.cpp`, includes them, inside an anonymous
+  namespace if the headers allow. `src/ace_writer.hpp` is the narrow interface
+  `stage_ar.cpp` sees: no ggml or upstream types in it.
+- Prompt: chat with `# Caption` + `# Lyric`; then the plan (YAML, ends at
+  `</think>`), the score (`<abc>` ... `</abc>`), the codes.
+- **The recurrent state cannot be rewound.** Feeding is append-only. Going back
+  means restoring a copied cache set, or a new prefill. Nothing may assume
+  that dropping KV cells is enough.
+- Token ids differ between the models. The score crosses as text, codes as
+  0..32767.
+
+## 2. Request
+
+```json
+"writers": [
+  { "score": "ace" },
+  { "section": "verse", "score": "yue2" },
+  { "section": "bridge", "score": "ace", "semantic": "ace" },
+  { "section": "chorus", "nth": 3, "score": "yue2", "semantic": "yue2" }
+],
+"ace": { "caption": "...", "lyrics": "...", "seed": 1 }
+```
+
+- An entry holds from its section until the next entry. The first entry may leave
+  `section` out: it holds from the start of the score, header included. Without
+  such an entry YuE2 starts. `section` / `nth` (default 1) as in `sections`; order
+  in the array = order in the song.
+- `score`, `semantic`: `"yue2"` or `"ace"`. A missing one: `score` keeps the
+  previous entry's writer, `semantic` is `"yue2"`. At least one must be given.
+- `ace` is optional. `caption` defaults to `style`, `lyrics` to `lyrics`, `seed`
+  to `seed`. ACE's lyrics may carry arrangement notes in the section tags
+  (`[Chorus - Full Orchestra]`), YuE2's may not, hence two fields. `plan`: a
+  ready plan. `rewrite_caption` (default true): false makes the plan carry the
+  caption as written. `score_sampling`: temperature, top_k, top_p.
+- Unknown keys, and `writers` beside `abc`, `cfg_score`, `cot` other than `full`,
+  `--draft`: request errors, before anything loads, until a milestone lifts them.
+
+## 3. Turn-taking on the score
+
+- The writer whose turn it is writes until it has written a complete section
+  comment line (`% <label>\n` at the start of a line). That line is kept. If the
+  request gives that section to the other model, the other one continues right
+  after it. So the outgoing writer decides WHEN the next section starts and which
+  one it is; the request only decides who writes it.
+- Hand over at line ends only. The text written since the incoming model's last
+  turn is tokenized by it and fed.
+- Either model ending the score ends it. An entry whose section never came is a
+  warning on stderr and in `result.json`, not an error.
+- `score_key` / `score_tempo` with ACE opening: they also go into its plan
+  (`keyscale`, `bpm`).
+- Bar repairs, runaway stop and header checks apply to YuE2's lines as today. A
+  score with no sung note is reported: ACE then speaks the words.
+- `score.abc` is one plain score. `result.json` gets a `writers` block: who wrote
+  which lines; the ACE plan is kept as `ace_plan.yaml`.
+
+## 4. ACE in the semantic phase
+
+An entry with `"semantic": "ace"`: from that section's first frame (the clock and
+`lead_frames` of SPEC_SECTIONS) ACE gets its prompt, plan, the whole score and all
+codes so far, and samples with its own recipe until the next entry's frame. YuE2
+is then fed the codes ACE wrote. `semantic.npy` is one stream; `result.json` lists
+the frame spans.
+
+## 5. Blended guidance
+
+Both models read the same history; per step, over the codes and the end token,
+
+    log p = (1 - w) * log p_yue2 + w * log p_ace
+
+each log-softmaxed over that set first, then YuE2's sampler. `w` is a curve like
+those of SPEC_GUIDANCE. Details when milestone 3 has been heard.
+
+## 6. Milestones
+
+| | What | Accept when |
+|---|---|---|
+| 1 | Vendored model, `ace_writer`, `yue2 ace-score --request R.json --artifacts DIR`: ACE writes plan + score alone | token-identical plan and score to acemusic.cpp's `am-synth` with `"music": false`, same ggml, same device, same seed, 3 requests; every existing test unchanged; a build with `-DYUE2_ACE=OFF` works |
+| 2 | `writers` with `score`, both directions | no `writers`: bit-identical. ACE's part of a mixed score identical to ACE alone up to the handover. A handover and back gives a score that parses, with no bar lost at the seams |
+| 3 | `semantic` in `writers` | codes ACE writes from a history equal those of a fresh prefill of the same history |
+| 4 | Blend | `w = 0` bit-identical to YuE2 alone |
+
+Memory: both models fit a 24 GB card together (2.3 GB Q8 + 3.9 GB BF16). ACE's is
+loaded only for a request that uses it, and freed before the NAR like the AR.
