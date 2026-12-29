@@ -769,6 +769,27 @@ const RequestCase REQUEST_CASES[] =
 	  "\"score_key\": \"Gm\"",
 	  "\"score_key\" with \"handover\"", "a handover reuses its base take's score" },
 
+	// --- "ace", SPEC_ACE §2 -------------------------------------------------
+	{ "\"ace\": {}",                           nullptr, "every default" },
+	{ "\"ace\": null",                         nullptr, "null is absent" },
+	{ "\"ace\": {\"caption\": \"a\", \"lyrics\": \"b\", \"plan\": \"bpm: 90\", \"language\": \"en\", "
+	  "\"seed\": 2, \"rewrite_caption\": false, "
+	  "\"score_sampling\": {\"temperature\": 0.9, \"top_k\": 20, \"top_p\": 1}}", nullptr, "every key" },
+	{ "\"writers\": null",                     nullptr, "null is absent" },
+	{ "\"writers\": [{\"score\": \"ace\"}]",   "\"writers\" is not built yet", "milestone 2's key" },
+	{ "\"ace\": []",                           "\"ace\": must be an object", "a list" },
+	{ "\"ace\": {\"captoin\": \"a\"}",         "unknown key \"captoin\"", "a misspelt key" },
+	{ "\"ace\": {\"lyrics\": 3}",              "\"lyrics\" must be a string", "lyrics that are not text" },
+	{ "\"ace\": {\"plan\": \" \\n\"}",         "\"plan\" requires nonempty text", "an empty plan" },
+	{ "\"ace\": {\"language\": \"English\"}",  "\"language\" must be the code", "a name for a code" },
+	{ "\"ace\": {\"seed\": -1}",               "\"seed\" must be a non-negative integer", "a negative seed" },
+	{ "\"ace\": {\"seed\": 9223372036854775808}", "\"seed\" must be a non-negative integer", "a seed of 2**63" },
+	{ "\"ace\": {\"rewrite_caption\": 0}",     "must be true or false", "a number for a switch" },
+	{ "\"ace\": {\"score_sampling\": {\"temperature\": 0}}", "\"temperature\" must be a number in", "greedy" },
+	{ "\"ace\": {\"score_sampling\": {\"top_k\": 2.5}}",     "\"top_k\" must be an integer in", "a fraction" },
+	{ "\"ace\": {\"score_sampling\": {\"top_p\": 1.1}}",     "\"top_p\" must be a number in", "top_p above 1" },
+	{ "\"ace\": {\"score_sampling\": {\"min_p\": 0.1}}",     "unknown key \"min_p\"", "an unknown recipe key" },
+
 	// --- "score_temperature", SPEC_NEGATIVE §12 -----------------------------
 	{ "\"score_temperature\": 0.95",          nullptr, "a hotter score phase" },
 	{ "\"score_temperature\": 2",             nullptr, "the upper bound" },
@@ -1080,6 +1101,31 @@ void run_negative()
 	}
 }
 
+// --------------------------------------------------------------- the ace job ---
+
+// SPEC_ACE §2: what ACE is asked defaults to the request's own fields.
+void run_ace()
+{
+	Request req;
+	AceJob  job;
+	if (accepted_request("ace_job(defaults)", "\"seed\": 7, \"score_key\": \"Gm\", \"score_tempo\": 90", req))
+	{
+		const std::string err = ace_job(req, job);
+		check(err.empty() && job.caption == req.style && job.lyrics == req.lyrics && job.seed == 7 &&
+		      job.key == "Gm" && job.tempo == 90 && job.rewrite_caption && job.plan.empty() && job.language.empty(),
+		      "ace_job(defaults)", err + job.caption, "the request's own fields");
+	}
+	Request own;
+	if (accepted_request("ace_job(own)", "\"seed\": 7, \"ace\": {\"caption\": \"a\", \"lyrics\": \"b\", \"seed\": 9, "
+	                     "\"rewrite_caption\": false, \"score_sampling\": {\"top_k\": 20}}", own))
+	{
+		const std::string err = ace_job(own, job);
+		check(err.empty() && job.caption == "a" && job.lyrics == "b" && job.seed == 9 && !job.rewrite_caption &&
+		      job.score.top_k == 20 && job.score.temperature == 0.7 && job.key.empty() && job.tempo == 0,
+		      "ace_job(own)", err + job.caption, "the ace block's");
+	}
+}
+
 // ----------------------------------------------------------- the row spans ---
 
 // SPEC_NEGATIVE §8.2: a branch row carries exactly the ids the phase's sampler
@@ -1353,6 +1399,7 @@ int main(int argc, char ** argv)
 	run_draft_guard();
 	run_plans();
 	run_negative();
+	run_ace();
 	run_spans();
 	run_header();
 

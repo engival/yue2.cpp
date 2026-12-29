@@ -1,0 +1,536 @@
+// See ace_writer.hpp. The plan stage and the close of the score follow
+// lm_run_stages (src/ace/stages.h) for one song, the write loop lm_decode
+// (src/ace/generate.h) for one sequence that can pause and go back: the same evaluations in
+// the same order, so the tokens are the upstream tool's.
+
+#include "ace_writer.hpp"
+
+#include "common/device.hpp"
+#include "common/gguf_kv.hpp"
+#include "common/util.hpp"
+
+// Everything the vendored headers include, first, so that inside the namespace
+// below their own #includes are no-ops.
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+#include "yyjson.h"
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#ifdef _MSC_VER
+#pragma warning(disable : 4505)   // vendored static functions nobody calls; reported at the end of the file
+#endif
+
+namespace
+{
+
+#include "stages.h"
+
+int code_points(const std::string & s)
+{
+	int n = 0;
+	for (char c : s)
+	{
+		n += ((unsigned char) c & 0xC0) != 0x80;
+	}
+	return n;
+}
+
+// The score stage. A failed evaluation leaves the cache in no known state: ACE_IDLE.
+enum WriterState
+{
+	ACE_IDLE,      // no plan yet
+	ACE_WRITING,   // ace_write goes on
+	ACE_ENDED,
+};
+
+// The plan values a job sets, spelled as the plan spells them.
+LMPlan given_values(const AceJob & job)
+{
+	LMPlan given;
+	if (!job.key.empty())
+	{
+		// "Gm" is "G minor"
+		std::string bpm, timesignature;
+		lm_score_metas("K:" + job.key + "\n", &bpm, &given.keyscale, &timesignature);
+	}
+	given.bpm      = job.tempo > 0 ? text_float((float) job.tempo) : "";
+	given.language = job.language.empty() ? "" : lm_plan_text("language", job.language);
+	return given;
+}
+
+// Two tempos as text. A score's is known to one decimal (lm_score_metas).
+bool same_tempo(const std::string & a, const std::string & b)
+{
+	double x, y;
+	return lm_number(a, &x) && lm_number(b, &y) && std::fabs(x - y) < 0.051;
+}
+
+// "" or where a given plan says something else than the job.
+std::string plan_conflict(const char * field, const std::string & has, const char * option, const std::string & wants)
+{
+	return "ACE's \"plan\" has " + (has.empty() ? std::string("no ") + field : std::string(field) + " \"" + has + "\"") +
+	       " and " + option + " asks for \"" + wants + "\": make them agree or drop one";
+}
+
+} // namespace
+
+struct AceWriter
+{
+	LM           lm = {};
+	BPETokenizer tok;
+	LMTokens     tokens = {};
+	std::string  device;       // backend_init keeps a pointer to it while the model loads
+	LMCache      cache = {};   // of the score stage; the plan stage has its own
+
+	LMJob        job;
+	LMPlan       given;        // the plan values the job sets
+	LMSong       song;
+	int          limit = 0;    // most tokens of the score
+	WriterState  state = ACE_IDLE;
+
+	// The score so far. A token's place in `ids` is also its place in the seed's stream.
+	struct Written
+	{
+		std::vector<int> queue;   // not read by the model yet
+		std::vector<int> ids;
+		std::string      text;
+	};
+	Written      now;
+	bool         has_saved = false;
+	Written      saved;
+	LMCache      saved_cache = {};
+
+	std::vector<float>       logits;
+	std::vector<LMCandidate> candidates;
+	AceStats                 stats;
+};
+
+// lm_eval knows its graph's cache by its address alone, and a cache that replaces
+// another has the same one: every time a cache is made, the graph has to go.
+static void forget_graph(AceWriter & w)
+{
+	static_graph_release(&w.lm.graph.graph, w.lm.sched);
+	w.lm.graph.built = false;
+}
+
+// Between two caches of one set. Not through LMCache::views, as lm_cache_copy does:
+// with a single set those hold the first key/value head only (ggml_n_dims drops
+// the trailing 1 they are cut along).
+static void copy_cache(const LMCache & from, LMCache & to)
+{
+	for (size_t i = 0; i < from.slots.size(); i++)
+	{
+		const Qwen35Slot & a = from.slots[i];
+		const Qwen35Slot & b = to.slots[i];
+		if (a.k != nullptr)
+		{
+			ggml_backend_tensor_copy(a.k, b.k);
+			ggml_backend_tensor_copy(a.v, b.v);
+		} else {
+			ggml_backend_tensor_copy(a.conv, b.conv);
+			ggml_backend_tensor_copy(a.delta, b.delta);
+		}
+	}
+	to.pos = from.pos;
+}
+
+std::string ace_check(const AceJob & job)
+{
+	std::string user;
+	if (!lm_user_prompt(text_strip(job.caption), text_strip(job.lyrics), &user))
+	{
+		return "ACE needs a caption (\"style\", or \"caption\" in \"ace\")";
+	}
+	// lm_user_prompt cuts what is too long: a full block counts as cut.
+	if (code_points(user) >= LM_USER_PROMPT_MAX)
+	{
+		return "ACE's caption and lyrics are too long: together they may hold " +
+		       std::to_string(LM_USER_PROMPT_MAX - 1 - (int) strlen("# Caption\n\n\n# Lyric\n\n")) + " characters";
+	}
+	if (!job.rewrite_caption &&
+	    (code_points(job.caption) > LM_PLAN_CAPTION_MAX || job.caption.find(LM_THINK_START) != std::string::npos ||
+	     job.caption.find(LM_THINK_END) != std::string::npos || job.caption.find("<|") != std::string::npos))
+	{
+		return "with \"rewrite_caption\": false ACE's caption must fit " + std::to_string(LM_PLAN_CAPTION_MAX) +
+		       " characters and hold no <think>, </think> or <|";
+	}
+	if (job.plan.empty())
+	{
+		return "";
+	}
+	LMPlan fields;
+	double seconds;
+	if (!lm_plan_parse(lm_plan_wrap(job.plan), &fields) || !lm_plan_duration(fields, &seconds))
+	{
+		return "ACE's \"plan\" must be YAML fields, one per line, with a \"duration\" in seconds";
+	}
+	const LMPlan given = given_values(job);
+	if (!given.keyscale.empty() && fields.keyscale != given.keyscale)
+	{
+		return plan_conflict("keyscale", fields.keyscale, "\"score_key\"", given.keyscale);
+	}
+	double bpm;
+	if (!given.bpm.empty() && !(lm_number(fields.bpm, &bpm) && (float) bpm == (float) job.tempo))
+	{
+		return plan_conflict("bpm", fields.bpm, "\"score_tempo\"", given.bpm);
+	}
+	if (fields.language != job.language && !job.language.empty())
+	{
+		return plan_conflict("language", fields.language, "\"language\"", job.language);
+	}
+	return "";
+}
+
+AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, std::string & err)
+{
+	// The vendored loader exits on a file of another kind.
+	gguf_init_params params = { true, nullptr };
+	gguf_context *   header = gguf_init_from_file(model.c_str(), params);
+	if (header == nullptr)
+	{
+		err = "cannot read " + model;
+		return nullptr;
+	}
+	const std::string arch = kv_str(header, "general.architecture");
+	gguf_free(header);
+	if (arch != "acemusic-lm")
+	{
+		err = model + " is not ACE Music's language model (architecture \"" + arch + "\", wanted \"acemusic-lm\")";
+		return nullptr;
+	}
+
+	std::unique_ptr<AceWriter> w(new AceWriter());
+	w->device        = device == "cpu" ? "CPU" : ggml_backend_dev_name(vulkan_device(gpu));
+	g_backend_device = w->device.c_str();
+
+	// backend_load installs a log callback of its own: put the caller's back.
+	ggml_log_callback log;
+	void *            log_data;
+	ggml_log_get(&log, &log_data);
+	const bool ok = load_bpe_from_gguf(&w->tok, model.c_str()) && lm_tokens_load(&w->tok, &w->tokens) &&
+	                lm_load(&w->lm, model.c_str());
+	ggml_log_set(log, log_data);
+	g_backend_device = nullptr;
+	if (!ok)
+	{
+		err = "cannot load " + model;
+		return nullptr;
+	}
+	// The vendored code shares one backend among all its models, whatever device a later one asks for.
+	const std::string got = ggml_backend_dev_name(ggml_backend_get_device(w->lm.backend));
+	if (got != w->device)
+	{
+		err = "ACE's model was to run on " + w->device + " and got " + got;
+		ace_close(w.release());
+		return nullptr;
+	}
+	return w.release();
+}
+
+void ace_close(AceWriter * w)
+{
+	if (w == nullptr)
+	{
+		return;
+	}
+	lm_cache_free(&w->cache);
+	lm_cache_free(&w->saved_cache);
+	lm_free(&w->lm);
+	delete w;
+}
+
+std::string ace_plan(AceWriter & w, const AceJob & job)
+{
+	const double t0 = now_seconds();
+	w.state     = ACE_IDLE;
+	w.has_saved = false;
+	w.stats     = AceStats();
+	w.song      = LMSong();
+	w.given     = given_values(job);
+	lm_cache_free(&w.saved_cache);
+	const std::string err = ace_check(job);
+	if (!err.empty())
+	{
+		return err;
+	}
+
+	LMJob & j      = w.job;
+	j              = LMJob();
+	j.caption      = text_strip(job.caption);
+	j.lyrics       = text_strip(job.lyrics);
+	j.lock_caption = !job.rewrite_caption;
+	j.abc          = true;
+	j.plan         = job.plan.empty() ? "" : lm_plan_wrap(job.plan);
+	j.max_duration = LM_DURATION_MAX;
+	j.seed         = (int64_t) job.seed;
+	for (int i = 0; i < 3; i++)
+	{
+		j.sampling[i] = LM_SAMPLING_DEFAULTS[i];
+	}
+	j.sampling[LM_STAGE_ABC].temperature = (float) job.score.temperature;
+	j.sampling[LM_STAGE_ABC].top_k       = job.score.top_k;
+	j.sampling[LM_STAGE_ABC].top_p       = (float) job.score.top_p;
+
+	std::string user;
+	lm_user_prompt(j.caption, j.lyrics, &user);
+	std::string forced;
+	if (!j.plan.empty())
+	{
+		// Through the tokenizer, as upstream has it, but never back to the model: ace_check
+		// has seen that it agrees with the job, so no value is forced.
+		const std::vector<int> ids = bpe_encode_special(&w.tok, j.plan);
+		w.stats.plan_tokens = (int) ids.size();
+		if (!lm_close_plan(j, LMPlan(), bpe_decode(&w.tok, ids), false, &w.song, &forced))
+		{
+			return "ACE's \"plan\" cannot be read";
+		}
+	} else {
+		// The tempo opens the plan, so a given one stands before ACE starts. A plan
+		// that departs from a later given value is cut there and written on.
+		const std::vector<int> opening = w.given.bpm.empty() ? std::vector<int>() :
+			bpe_encode_special(&w.tok, std::string(LM_THINK_START) + "\nbpm: " + w.given.bpm + "\n");
+		const std::vector<int> prefix  = lm_chat_ids(&w.tok, w.tokens, user, true, "");
+		std::vector<int>       ids     = opening;
+		for (int attempt = 0;;)
+		{
+			std::vector<LMSequence> seqs = { { prefix, ids, std::min(LM_PLAN_LIMIT, LM_CONTEXT - (int) prefix.size()),
+				j.seed + attempt * LM_PLAN_SEED_STRIDE, 0, false } };
+			forget_graph(w);
+			if (!lm_generate(&w.lm, &w.tok, w.tokens, LM_STAGE_PLAN, j.sampling[LM_STAGE_PLAN], &seqs))
+			{
+				return "ACE's plan stage failed";
+			}
+			w.stats.plan_tokens = (int) seqs[0].ids.size();
+			if (!lm_close_plan(j, w.given, bpe_decode(&w.tok, seqs[0].ids), true, &w.song, &forced))
+			{
+				if (++attempt >= LM_PLAN_ATTEMPTS)
+				{
+					return "ACE wrote no plan that can be read";
+				}
+				fprintf(stderr, "ace: unreadable plan, attempt %d\n", attempt + 1);
+				ids = opening;
+			} else if (!forced.empty()) {
+				ids = bpe_encode_special(&w.tok, forced);
+			} else {
+				break;
+			}
+		}
+	}
+	if (!w.song.error.empty())
+	{
+		return w.song.error;
+	}
+
+	w.now       = AceWriter::Written();
+	w.now.queue = lm_chat_ids(&w.tok, w.tokens, user, true, w.song.plan + LM_ABC_START);
+	w.limit     = std::min(LM_ABC_LIMIT, LM_CONTEXT - (int) w.now.queue.size());
+	w.stats.score_prefix = (int) w.now.queue.size();
+	if (w.limit < 1)
+	{
+		return "ACE's plan leaves no room for a score";
+	}
+	forget_graph(w);
+	lm_cache_free(&w.cache);
+	if (!lm_cache_alloc(&w.lm, &w.cache, 1, w.stats.score_prefix + w.limit))
+	{
+		return "no memory for ACE's cache";
+	}
+	w.state = ACE_WRITING;
+	w.stats.plan_seconds = now_seconds() - t0;
+	return "";
+}
+
+std::string ace_write(AceWriter & w, const std::function<bool(const std::string & score)> & pause, AceStop & why)
+{
+	if (w.state != ACE_WRITING)
+	{
+		return w.state == ACE_ENDED ? "ACE's score has ended" : "ACE has no plan to write a score for";
+	}
+	const double t0 = now_seconds();
+	int          row0, rows;
+	lm_stage_rows(w.tokens, LM_STAGE_ABC, &row0, &rows);
+	w.logits.resize((size_t) rows);
+	AceWriter::Written & now = w.now;
+	for (bool writing = true; writing;)
+	{
+		if (!lm_eval(&w.lm, &w.cache, now.queue.data(), (int) now.queue.size(), 1, 0, row0, rows, w.logits.data()))
+		{
+			w.state = ACE_IDLE;
+			return "ACE's score stage failed";
+		}
+		lm_distribution(w.logits.data(), w.tokens, LM_STAGE_ABC, w.job.sampling[LM_STAGE_ABC], now.ids, w.candidates);
+		const int token = lm_draw(w.candidates, w.job.seed, (int64_t) now.ids.size());
+		now.ids.push_back(token);
+		now.text += bpe_decode(&w.tok, { token });
+		now.queue.assign(1, token);
+
+		writing = false;
+		if (lm_stage_stops(w.tokens, LM_STAGE_ABC, token, now.text))
+		{
+			why     = ACE_CLOSED;
+			w.state = ACE_ENDED;
+		} else if ((int) now.ids.size() >= w.limit) {
+			why     = ACE_BUDGET;
+			w.state = ACE_ENDED;
+		} else if (pause && pause(now.text)) {
+			why = ACE_PAUSED;
+		} else {
+			writing = true;
+		}
+	}
+	w.stats.score_seconds += now_seconds() - t0;
+	return "";
+}
+
+std::string ace_append(AceWriter & w, const std::string & text)
+{
+	if (w.state != ACE_WRITING)
+	{
+		return "ACE is not writing a score that text could be added to";
+	}
+	if (text.empty())
+	{
+		return "";
+	}
+	if (text.back() != '\n' || (!w.now.text.empty() && w.now.text.back() != '\n'))
+	{
+		return "text is added to ACE's score in whole lines, at a line end";
+	}
+	if (text.find(LM_ABC_END) != std::string::npos)
+	{
+		return std::string("text for ACE's score holds ") + LM_ABC_END;
+	}
+	// Never as added tokens: the repetition penalty indexes the ordinary vocabulary by these ids.
+	const std::vector<int> ids = bpe_encode(&w.tok, text);
+	if (w.now.ids.size() + ids.size() >= (size_t) w.limit)
+	{
+		return "the text leaves ACE no room to go on";
+	}
+	w.now.queue.insert(w.now.queue.end(), ids.begin(), ids.end());
+	w.now.ids.insert(w.now.ids.end(), ids.begin(), ids.end());
+	w.now.text += text;
+	return "";
+}
+
+std::string ace_save(AceWriter & w)
+{
+	if (w.state != ACE_WRITING)
+	{
+		return "ACE is not writing a score that could be saved";
+	}
+	if (w.saved_cache.buf == nullptr && !lm_cache_alloc(&w.lm, &w.saved_cache, 1, w.cache.max_seq))
+	{
+		lm_cache_free(&w.saved_cache);
+		return "no memory for a copy of ACE's cache";
+	}
+	copy_cache(w.cache, w.saved_cache);
+	w.saved     = w.now;
+	w.has_saved = true;
+	return "";
+}
+
+std::string ace_restore(AceWriter & w)
+{
+	if (w.state == ACE_IDLE || !w.has_saved)
+	{
+		return "ACE has no saved state";
+	}
+	copy_cache(w.saved_cache, w.cache);
+	w.now   = w.saved;
+	w.state = ACE_WRITING;
+	return "";
+}
+
+std::string ace_finish(AceWriter & w, AceScore & out)
+{
+	if (w.state != ACE_ENDED)
+	{
+		return "ACE's score has not ended";
+	}
+	out = AceScore();
+	const std::string & text = w.now.text;
+	const size_t        end  = text.find(LM_ABC_END);
+	out.score = end != std::string::npos ? text.substr(0, end) : lm_score_complete_prefix(text);
+	if (end == std::string::npos)
+	{
+		if (out.score.empty())
+		{
+			return "ACE's score has no complete bar";
+		}
+		out.score += "\n";
+	}
+	out.plan     = lm_plan_body(w.song.plan);
+	out.followed = out.plan;
+	if (w.job.plan.empty())
+	{
+		std::string followed;
+		LMPlan      fields;
+		if (!lm_plan_follow_score(w.song.plan, out.score, w.given, &followed) || !lm_plan_parse(followed, &fields))
+		{
+			return "ACE's plan cannot follow the tempo, key and metre of its score";
+		}
+		out.followed = lm_plan_body(followed);
+		for (const LMPlanField & field : LM_PLAN_FIELDS)
+		{
+			const std::string & before = w.song.fields.*field.value;
+			const std::string & after  = fields.*field.value;
+			if (before != after)
+			{
+				out.changes += (out.changes.empty() ? "" : ", ") + std::string(field.key) + " " + before + " -> " + after;
+			}
+		}
+	}
+
+	std::string bpm, keyscale, timesignature;
+	lm_score_metas(out.score, &bpm, &keyscale, &timesignature);
+	if (!w.given.keyscale.empty() && keyscale != w.given.keyscale)
+	{
+		out.departs = "score_key asks for " + w.given.keyscale + ", the score is in " + (keyscale.empty() ? "another key" : keyscale);
+	}
+	if (!w.given.bpm.empty() && !same_tempo(bpm, w.given.bpm))
+	{
+		out.departs += (out.departs.empty() ? "" : "; ") + std::string("score_tempo asks for ") + w.given.bpm +
+		               ", the score has " + (bpm.empty() ? "no tempo that can be read" : bpm);
+	}
+	return "";
+}
+
+AceStats ace_stats(const AceWriter & w)
+{
+	AceStats st     = w.stats;
+	st.score_tokens = (int) w.now.ids.size();
+	return st;
+}

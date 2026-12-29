@@ -83,6 +83,9 @@ jobs:
           cp "$deps/glslang-src/LICENSE.txt" "dist/$name/licenses/glslang-LICENSE.txt"
           cp "$deps/spirv-tools-src/LICENSE" "dist/$name/licenses/SPIRV-Tools-LICENSE.txt"
           cp "$deps/spirv-headers-src/LICENSE" "dist/$name/licenses/SPIRV-Headers-LICENSE.txt"
+          cp src/ace/LICENSE "dist/$name/licenses/acemusic.cpp-LICENSE.txt"
+          cp src/ace/ACE-Music-V1-Flash.LICENSE "dist/$name/licenses/ACE-Music-V1-Flash-code-LICENSE.txt"
+          cp src/ace/py3langid.LICENSE "dist/$name/licenses/py3langid-LICENSE.txt"
           tar -C dist -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz"
 
@@ -157,6 +160,9 @@ jobs:
           Copy-Item "$deps\glslang-src\LICENSE.txt" "$dir\licenses\glslang-LICENSE.txt"
           Copy-Item "$deps\spirv-tools-src\LICENSE" "$dir\licenses\SPIRV-Tools-LICENSE.txt"
           Copy-Item "$deps\spirv-headers-src\LICENSE" "$dir\licenses\SPIRV-Headers-LICENSE.txt"
+          Copy-Item src\ace\LICENSE "$dir\licenses\acemusic.cpp-LICENSE.txt"
+          Copy-Item src\ace\ACE-Music-V1-Flash.LICENSE "$dir\licenses\ACE-Music-V1-Flash-code-LICENSE.txt"
+          Copy-Item src\ace\py3langid.LICENSE "$dir\licenses\py3langid-LICENSE.txt"
           (Get-Content .github\release\README-QUICKSTART.txt) -replace '@VERSION@', $env:TAG |
             Set-Content -Encoding utf8 "$dir\README-QUICKSTART.txt"
           Get-ChildItem -Recurse $dir | ForEach-Object { Write-Host $_.FullName }

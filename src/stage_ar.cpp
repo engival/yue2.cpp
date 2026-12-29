@@ -8,6 +8,7 @@
 
 #include "stage_ar.hpp"
 
+#include "ace_writer.hpp"
 #include "draft_accept.hpp"
 #include "draft_eagle3.hpp"
 #include "lyric_cursor.hpp"
@@ -312,6 +313,7 @@ struct Request
 	std::vector<HandoverEntry> handover;
 	json        handover_json;                    // the block as the request wrote it (§6)
 	std::string base_take;                        // an earlier render to use as the base take
+	json        ace;                              // "ace": SPEC_ACE.md §2, checked, null = absent
 	std::string id         = "song";
 
 	std::string text() const
@@ -3270,6 +3272,115 @@ static std::string parse_semantic_keep(const json & v, Request & req)
 	return "";
 }
 
+// "ace" (SPEC_ACE §2): what ACE Music's model is asked for where it differs from
+// the request's own fields. Overwrites the members of `job` it has a key for.
+static std::string parse_ace(const json & v, AceJob & job)
+{
+	if (!v.is_object())
+	{
+		return "must be an object";
+	}
+	for (auto it = v.begin(); it != v.end(); ++it)
+	{
+		const std::string & key   = it.key();
+		const json &        value = it.value();
+		if (key == "caption" || key == "lyrics" || key == "plan" || key == "language")
+		{
+			if (value.is_null())
+			{
+				continue;
+			}
+			if (!value.is_string())
+			{
+				return strf("\"%s\" must be a string", key.c_str());
+			}
+			const std::string text = value.get<std::string>();
+			if (key == "language" && (text.size() < 2 || text.size() > 3 ||
+			    text.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos))
+			{
+				return "\"language\" must be the code of the vocals' language (\"en\")";
+			}
+			if (key == "plan" && text.find_first_not_of(" \t\n\r\f\v") == std::string::npos)
+			{
+				return "\"plan\" requires nonempty text";
+			}
+			(key == "caption" ? job.caption : key == "lyrics" ? job.lyrics : key == "plan" ? job.plan : job.language) = text;
+		} else if (key == "seed") {
+			if (value.is_null())
+			{
+				continue;
+			}
+			if (!value.is_number_unsigned() || value.get<uint64_t>() >= (uint64_t) 1 << 63)
+			{
+				return "\"seed\" must be a non-negative integer below 2**63";
+			}
+			job.seed = value.get<uint64_t>();
+		} else if (key == "rewrite_caption") {
+			if (value.is_null())
+			{
+				continue;
+			}
+			if (!value.is_boolean())
+			{
+				return "\"rewrite_caption\" must be true or false";
+			}
+			job.rewrite_caption = value.get<bool>();
+		} else if (key == "score_sampling") {
+			if (value.is_null())
+			{
+				continue;
+			}
+			if (!value.is_object())
+			{
+				return "\"score_sampling\" must be an object";
+			}
+			// The bounds are the release's (src/ace/sampling.h, lm_sampling_valid).
+			for (auto s = value.begin(); s != value.end(); ++s)
+			{
+				if (s.key() == "top_k")
+				{
+					if (!s.value().is_number_integer() || s.value().get<int64_t>() < 1 || s.value().get<int64_t>() > 1000)
+					{
+						return "\"top_k\" must be an integer in [1, 1000]";
+					}
+					job.score.top_k = s.value().get<int>();
+				} else if (s.key() == "temperature") {
+					if (!s.value().is_number() || !(s.value().get<double>() >= 0.05 && s.value().get<double>() <= 2))
+					{
+						return "\"temperature\" must be a number in [0.05, 2]";
+					}
+					job.score.temperature = s.value().get<double>();
+				} else if (s.key() == "top_p") {
+					if (!s.value().is_number() || !(s.value().get<double>() >= 0.01 && s.value().get<double>() <= 1))
+					{
+						return "\"top_p\" must be a number in [0.01, 1]";
+					}
+					job.score.top_p = s.value().get<double>();
+				} else {
+					return strf("\"score_sampling\": unknown key \"%s\" (temperature, top_k, top_p)", s.key().c_str());
+				}
+			}
+		} else {
+			return strf("unknown key \"%s\" (caption, lyrics, plan, language, seed, rewrite_caption, "
+			            "score_sampling)", key.c_str());
+		}
+	}
+	return "";
+}
+
+// What ACE is asked to write for a request that parsed: the request's own fields,
+// then its "ace" block over them.
+static std::string ace_job(const Request & r, AceJob & job)
+{
+	job         = AceJob();
+	job.caption = r.style;
+	job.lyrics  = r.lyrics;
+	job.key     = r.score_key;
+	job.tempo   = r.has_tempo ? r.score_tempo : 0;
+	job.seed    = r.seed;
+	return r.ace.is_null() ? "" : parse_ace(r.ace, job);
+}
+
 // The request as JSON, with `where` naming it in the error messages. Split out
 // of parse_request so tests/guidance.cpp can drive the request errors of
 // SPEC_GUIDANCE §2.3/§2.4 without a file on disk.
@@ -3468,6 +3579,21 @@ static std::string parse_request_json(const json & root, const std::string & whe
 			return strf("%s: \"semantic_keep\": %s", path, err.c_str());
 		}
 		req.has_keep = true;
+	}
+	if (root.contains("writers") && !root["writers"].is_null())
+	{
+		return strf("%s: \"writers\" is not built yet (SPEC_ACE.md); `yue2 ace-score` has ACE write a "
+		            "whole score", path);
+	}
+	if (root.contains("ace") && !root["ace"].is_null())
+	{
+		AceJob            job;
+		const std::string err = parse_ace(root["ace"], job);
+		if (!err.empty())
+		{
+			return strf("%s: \"ace\": %s", path, err.c_str());
+		}
+		req.ace = root["ace"];
 	}
 	return "";
 }
@@ -8682,6 +8808,48 @@ void check_draft_args(const DraftParams & d, int live_cursor)
 	{
 		die("%s does not exist", d.file.c_str());
 	}
+}
+
+std::string load_ace_job(const std::string & path, AceJob & job)
+{
+	Request     req;
+	std::string err = parse_request(path, dir_of(path), req);
+	if (!err.empty())
+	{
+		return err;
+	}
+	err = validate_request(req);
+	if (err.empty() && (req.has_abc || req.has_tpl || req.has_handover || req.cot != "full"))
+	{
+		err = "ACE writes a whole score of its own: no \"abc\", \"abc_template\", \"handover\" or \"cot\" other than full";
+	}
+	if (!err.empty())
+	{
+		return strf("%s: %s", path.c_str(), err.c_str());
+	}
+	// ("semantic_keep" and "base_take" need options that were refused above.)
+	std::string ignored;
+	const std::pair<bool, const char *> options[] = {
+		{ req.score_temperature > 0,    "score_temperature (ACE's is \"score_sampling\" in \"ace\")" },
+		{ req.cfg_score != 1.0,         "cfg_score" },
+		{ req.has_cfg,                  "cfg_scale" },
+		{ req.has_negative,             "negative_style" },
+		{ req.negative_lyrics,          "negative_lyrics" },
+		{ req.has_guidance,             "guidance" },
+		{ req.has_sections,             "sections" },
+	};
+	for (const std::pair<bool, const char *> & o : options)
+	{
+		if (o.first)
+		{
+			ignored += (ignored.empty() ? "" : ", ") + std::string(o.second);
+		}
+	}
+	if (!ignored.empty())
+	{
+		fprintf(stderr, "warning: %s: ACE's score does not use %s\n", path.c_str(), ignored.c_str());
+	}
+	return ace_job(req, job);
 }
 
 int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,

@@ -75,6 +75,30 @@ function(yue2_add_draft target)
 	endif()
 endfunction()
 
+# ACE Music's language model as a second writer (SPEC_ACE.md): acemusic.cpp's
+# headers, vendored in src/ace/ and read as system headers, since they are kept as
+# upstream has them. OFF compiles the stubs of src/ace_writer.hpp.
+option(YUE2_ACE "ACE Music's language model as a score writer (yue2 ace-score)" ON)
+message(STATUS "yue2: ACE Music score writer ${YUE2_ACE}")
+if(YUE2_ACE)
+	find_package(Threads REQUIRED)
+	add_library(yue2-yyjson STATIC src/ace/yyjson/yyjson.c)
+	target_include_directories(yue2-yyjson SYSTEM INTERFACE src/ace/yyjson)
+	if(MSVC)
+		target_compile_options(yue2-yyjson PRIVATE /W0)
+	else()
+		target_compile_options(yue2-yyjson PRIVATE -w)
+	endif()
+endif()
+function(yue2_add_ace target)
+	if(YUE2_ACE)
+		target_sources(${target} PRIVATE src/ace_writer.cpp)
+		target_include_directories(${target} SYSTEM PRIVATE src/ace)
+		target_compile_definitions(${target} PRIVATE YUE2_HAVE_ACE)
+		target_link_libraries(${target} PRIVATE yue2-yyjson Threads::Threads)
+	endif()
+endfunction()
+
 # vendor::hash gives us llama.cpp's SHA-256 (hash_sha256_hex) and vendor::nlohmann
 # the JSON header — both are built unconditionally by llama.cpp/vendor.
 add_executable(yue2-ar src/yue2-ar.cpp src/stage_ar.cpp)
@@ -103,7 +127,7 @@ if(NOT YUE2_VERSION)
 endif()
 message(STATUS "yue2: version ${YUE2_VERSION}")
 
-add_executable(yue2 src/yue2.cpp src/stage_song.cpp
+add_executable(yue2 src/yue2.cpp src/stage_song.cpp src/stage_ace.cpp
 	src/stage_ar.cpp src/stage_nar.cpp src/stage_vae.cpp src/convert.cpp)
 target_include_directories(yue2 PRIVATE src)
 target_link_libraries(yue2 PRIVATE llama ggml vendor::hash vendor::nlohmann PkgConfig::FLAC)
@@ -111,6 +135,7 @@ target_compile_options(yue2 PRIVATE ${YUE2_WARN_FLAGS})
 target_compile_definitions(yue2 PRIVATE YUE2_VERSION="${YUE2_VERSION}")
 yue2_add_opus(yue2)
 yue2_add_draft(yue2)
+yue2_add_ace(yue2)
 
 # `yue2 convert` (SPEC_CONVERT.md) reproduces numpy's float rounding bit for
 # bit, so no multiply may be fused into an add behind its back. Plain if()
@@ -174,6 +199,16 @@ if(YUE2_BUILD_TESTS)
 	target_link_libraries(yue2-numpy-exp PRIVATE ggml vendor::hash vendor::nlohmann)
 	target_compile_options(yue2-numpy-exp PRIVATE ${YUE2_WARN_FLAGS})
 	set_source_files_properties(tests/numpy_exp.cpp PROPERTIES COMPILE_OPTIONS ${YUE2_NO_FP_CONTRACT})
+
+	# ACE's writer: pausing, appending, saving and going back. Needs the model and
+	# a device, so smoke-test.sh does not run it.
+	if(YUE2_ACE)
+		add_executable(yue2-ace-writer tests/ace_writer.cpp)
+		target_include_directories(yue2-ace-writer PRIVATE src)
+		target_link_libraries(yue2-ace-writer PRIVATE ggml)
+		target_compile_options(yue2-ace-writer PRIVATE ${YUE2_WARN_FLAGS})
+		yue2_add_ace(yue2-ace-writer)
+	endif()
 
 	# Stage 12 (draft): the speculative accept/residual math of SPEC_DRAFT.md §4.2
 	# — chi-square of the emitted tokens against p over sparse random pairs. A

@@ -1,7 +1,7 @@
 # yue2.cpp — orientation for Claude
 
 YuE2-3B song generation (lyrics + style → FLAC) on ggml/Vulkan, no Python at
-runtime. One binary: `build/yue2 song|ar|nar|vae|noise`. README.md is the user
+runtime. One binary: `build/yue2 song|ar|nar|vae|noise|ace-score`. README.md is the user
 manual; this file is where things are and the rules that were learned the hard way.
 
 ## Map
@@ -14,7 +14,7 @@ manual; this file is where things are and the rules that were learned the hard w
 - `docs/vulkan_burst_investigation.md` — why F32 on ggml-vulkan needs
   `GGML_VK_DISABLE_F16` + `GGML_VK_DISABLE_COOPMAT` (fp16 staging of F32 matmul).
 - Request JSON options (`score_key`, `score_tempo`, `score_temperature`, `abc_template`, `cfg_score`,
-  `negative_*`, `sections`, `handover`, `semantic_keep`, …) — the table in README
+  `negative_*`, `sections`, `handover`, `semantic_keep`, `ace`, …) — the table in README
   "Write a request" indexes them all. They have no CLI flags. A new option gets a
   row there; it is parsed and validated in `src/stage_ar.cpp`, tested in
   `tests/guidance.cpp`.
@@ -34,6 +34,10 @@ manual; this file is where things are and the rules that were learned the hard w
   `YUE2_EAGLE3` (default ON) because it uses llama.cpp's experimental
   `src/llama-ext.h`: only `src/draft_eagle3.cpp` may include it; OFF builds the
   stubs in `draft_eagle3.hpp`. Keep `stage_ar.cpp` / `stage_song.cpp` `#ifdef`-free.
+- `SPEC_ACE.md` — ACE Music's language model as a second writer; built so far: `yue2 ace-score`
+  (`src/stage_ace.cpp`). `src/ace/` is vendored, unmodified: change `src/ace_writer.cpp`, the only file
+  that includes it, instead. CMake `YUE2_ACE` (default ON); OFF builds the stubs in `ace_writer.hpp`.
+  Model test: `yue2-ace-writer` (`src/STATUS_ACE.md`).
 - `src/lyric_cursor.*` — which lyric word and score note each frame is on (attention heads L14.H10 and
   L10.H3): `cursor_trace.npy` for every song, `--live-cursor` on screen. `src/STATUS_CURSOR.md`.
 - `tests/golden/` — golden inputs/outputs (`*.npy` gitignored, `*_meta.json`

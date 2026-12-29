@@ -3,6 +3,7 @@
 // the flags yue2-ar / yue2-nar / yue2-vae take. See SPEC_SINGLE.md.
 
 #include "convert.hpp"
+#include "stage_ace.hpp"
 #include "stage_ar.hpp"
 #include "stage_nar.hpp"
 #include "stage_song.hpp"
@@ -27,6 +28,7 @@ static void usage()
 	        "       yue2 ar    -m AR.gguf --request R.json --artifacts DIR ...\n"
 	        "       yue2 nar   --ar AR.gguf -m NAR.gguf --artifacts DIR -o latent.npy ...\n"
 	        "       yue2 vae   -m VAE.gguf -i latent.npy -o out.flac|out.opus ...\n"
+	        "       yue2 ace-score --request R.json --artifacts DIR ...   (ACE Music, https://acemusic.ai, writes the score)\n"
 	        "       yue2 noise --seed N --frames T -o noise.npy\n"
 	        "       yue2 convert [--src-3b DIR] [--src-vae DIR] [--out DIR] ...\n"
 	        "\n"
@@ -129,6 +131,10 @@ int main(int argc, char ** argv)
 	if (cmd == "ar")
 	{
 		return run_ar(parse_ar_args("yue2 ar", sub, rest), nullptr);
+	}
+	if (cmd == "ace-score")
+	{
+		return run_ace_score(parse_ace_score_args("yue2 ace-score", sub, rest));
 	}
 	if (cmd == "nar")
 	{

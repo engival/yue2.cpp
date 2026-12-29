@@ -206,3 +206,9 @@ int run_ar(const ArParams & p, ArResult * out);
 // rejected has ok == false. Returns 0 when every job succeeded.
 int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 	std::vector<ArResult> & results);
+
+// Reads a request file for ACE's writer (SPEC_ACE.md §2): its "ace" block over
+// style, lyrics, seed, score_key and score_tempo. "" or the error; options the
+// request has and ACE does not use are named on stderr.
+struct AceJob;
+std::string load_ace_job(const std::string & path, AceJob & job);

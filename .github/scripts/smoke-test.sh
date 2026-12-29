@@ -3,7 +3,8 @@
 #
 #	.github/scripts/smoke-test.sh BUILD_DIR
 #
-# - `yue2` with no arguments prints its usage and exits 1; `yue2 song --help` exits 0.
+# - `yue2` with no arguments prints its usage and exits 1; `yue2 song --help` and
+#   `yue2 ace-score --help` exit 0.
 # - `yue2 noise` reproduces the golden of tests/golden/noise_meta.json byte for byte
 #   (set NOISE_GOLDEN_SOFT=1 to downgrade a mismatch to a warning).
 # - Every tests-only target that needs no model (YUE2_BUILD_TESTS=ON) is run when
@@ -38,6 +39,9 @@ if ! grep -q "usage: yue2 song" "$work/noargs.err"; then fail "yue2 with no argu
 
 echo "== yue2 song --help"
 if ! "$yue2" song --help; then fail "yue2 song --help exited non-zero"; fi
+
+echo "== yue2 ace-score --help"
+if ! "$yue2" ace-score --help; then fail "yue2 ace-score --help exited non-zero"; fi
 
 echo "== yue2 noise vs tests/golden/noise_meta.json"
 meta=tests/golden/noise_meta.json
@@ -78,6 +82,7 @@ run_test()
 	echo "   ($((SECONDS - t0)) s)"
 }
 
+# yue2-ace-writer is not here: it needs ACE's weights.
 run_test yue2-numpy-exp
 run_test yue2-bars
 run_test yue2-guidance

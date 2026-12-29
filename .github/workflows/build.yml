@@ -20,13 +20,17 @@ concurrency:
 
 jobs:
   linux:
-    name: linux (ubuntu-22.04, EAGLE3 ${{ matrix.eagle3 }})
+    name: linux (ubuntu-22.04, EAGLE3 ${{ matrix.eagle3 }}, ACE ${{ matrix.ace }})
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         eagle3: ['ON', 'OFF']
+        ace: ['ON']
+        include:
+          - eagle3: 'ON'
+            ace: 'OFF'
 
     steps:
       - uses: actions/checkout@v6
@@ -38,7 +42,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: linux-2204-eagle3-${{ matrix.eagle3 }}
+          key: linux-2204-eagle3-${{ matrix.eagle3 }}-ace-${{ matrix.ace }}
           evict-old-files: 7d
           save: ${{ github.event_name == 'push' }}
 
@@ -53,6 +57,7 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DYUE2_OPUS=OFF \
             -DYUE2_EAGLE3=${{ matrix.eagle3 }} \
+            -DYUE2_ACE=${{ matrix.ace }} \
             -DYUE2_BUILD_TESTS=ON \
             "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
 

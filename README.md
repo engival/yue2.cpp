@@ -33,6 +33,9 @@ one checkpoint) and [`m-a-p/YuE2-Vae`](https://huggingface.co/m-a-p/YuE2-Vae)
 (the decoder), both CC BY-NC 4.0 — see the Quick start. Code is MIT; NOTICE.md
 has the lineage.
 
+Optionally a second model writes the score: `yue2 ace-score` runs the language model of
+ACE Music v1 Flash, by [ACE Music](https://acemusic.ai) ("Let ACE Music write the score").
+
 ## Quick start
 
 From a fresh clone to a FLAC. Needs libFLAC 1.5 (`pkg-config flac`), a Vulkan
@@ -100,7 +103,7 @@ They are optional; `convert_nar.py --lora` (baking a LoRA in) exists only there.
 **4. Write a request.** `style` and `lyrics` are required strings; `cot`
 (`off|melody|full`, default `full`), `seed` (integer in `[0, 2**63)`), `id`,
 `abc`, `abc_template` (or `lyrics_file` / `abc_file` / `abc_template_file`, below), `cfg_scale`, `negative_style`, `negative_lyrics`, `cfg_score`, `score_tempo`, `score_key`, `score_temperature`, `guidance`,
-`sections`, `semantic_keep`, `handover` and `base_take` are optional.
+`sections`, `semantic_keep`, `handover`, `base_take` and `ace` are optional.
 Lyrics carry `[Section]` tags on
 their own lines:
 
@@ -130,6 +133,7 @@ combine:
 | `sections` | tag swaps at named score sections |
 | `handover`, `base_take` | pass the song from one style's take to another's at a cut |
 | `semantic_keep` | keep the first N frames of an earlier render |
+| `ace` | what ACE Music's model is asked, for `yue2 ace-score` only ("Let ACE Music write the score") |
 
 **Lyrics and scores from files.** `"lyrics_file"`, `"abc_file"` and
 `"abc_template_file"` name a plain UTF-8 text file to read in place of
@@ -944,6 +948,51 @@ layout the Python pipeline's `SymbolicPlan.load()` verifies, so the reference
 NAR can resume from them, plus the two cursor files ("Lyric and score cursors"). Q8_0 on the 7900 XTX: ~200 tokens/s in both phases
 (torch ROCm: 42 / 33). The first Vulkan run of the 3B spends ~16 min compiling
 RADV pipelines; later runs start in under a second.
+
+## Let ACE Music write the score (`yue2 ace-score`)
+
+[ACE Music v1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), a model by
+[ACE Music](https://acemusic.ai), writes its scores in the same ABC dialect as YuE2.
+`ace-score` runs its language model on a request and leaves the score for YuE2 to sing:
+
+```bash
+hf download Serveurperso/ACE-Music-V1-Flash-GGUF ACE-Music-V1-Flash-lm-BF16.gguf   # 3.9 GB
+build/yue2 ace-score -m .../ACE-Music-V1-Flash-lm-BF16.gguf --request song.json --artifacts out/song-ace
+```
+
+The weights are under the
+[ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE).
+Without `-m` the file is looked for beside the binary. The directory gets:
+
+| file | |
+|---|---|
+| `score.abc` | the score. To render it, name it in a request: `"abc_file": "out/song-ace/score.abc"` |
+| `ace_plan.yaml` | the plan ACE read (caption, key, tempo, length). Given back as `plan` with the same request and seed, it gives the same score |
+| `ace_plan_followed.yaml` | that plan with the key, metre and tempo the score states instead; the command names the changes. Another plan, so it gives another score |
+| `ace_score.json` | settings, token counts, times |
+
+ACE reads the request's `style`, `lyrics`, `seed`, `score_key` and `score_tempo`. The last
+two go into its plan and are not forced as they are for YuE2: ACE may write another key
+or tempo, and the command warns when it did. An
+`"ace"` object says what it should get instead; every key is optional and an unknown
+one is an error:
+
+```json
+{ "style": "…", "lyrics": "…", "ace": { "lyrics": "[Chorus - Full Orchestra]\n…", "language": "en", "rewrite_caption": false } }
+```
+
+| key | |
+|---|---|
+| `caption`, `lyrics`, `seed` | in place of `style`, `lyrics`, `seed`. ACE's lyrics may carry arrangement notes in the section tags, YuE2's may not |
+| `rewrite_caption` | `true` (default): the plan describes the song in ACE's words; `false`: it carries the caption as written |
+| `language` | code of the vocals' language (`"en"`); without it the plan chooses |
+| `plan` | a ready plan, as `ace_plan.yaml` has it. It needs a `duration`, and must agree with `score_key`, `score_tempo` and `language` where they are given |
+| `score_sampling` | `temperature` (0.7), `top_k` (30), `top_p` (0.9) of the score |
+
+Caption and lyrics together may hold 4074 characters. `abc`, `abc_template`,
+`handover` and a `cot` other than `full` are refused; options that only steer YuE2 (`cfg_score`,
+`sections`, …) are named in a warning and not used. The other commands check the `ace` object and do
+not use it. `-DYUE2_ACE=OFF` builds without the model code.
 
 ## Flow-match the semantic tokens into a latent (`yue2-nar`)
 

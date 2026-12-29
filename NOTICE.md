@@ -36,10 +36,22 @@ converter reads weights the user has obtained from Hugging Face themselves.
 - **stable-audio-tools** (Oobleck VAE architecture) — Copyright (c) 2023
   Stability AI, MIT. Commit a6ae0cdf8b2eb1567a4b42ceadddec3712d99d45.
 - **BigVGAN SnakeBeta** — Copyright (c) 2022 NVIDIA CORPORATION, MIT.
+- **acemusic.cpp** ([ServeurpersoCom/acemusic.cpp](https://github.com/ServeurpersoCom/acemusic.cpp)) —
+  Copyright (c) 2023-2026 The acemusic.cpp authors, MIT. Its language-model
+  headers are vendored unmodified in `src/ace/` (commit
+  53bc029db12cd8568658e71c077afa3a62274df2, `src/ace/LICENSE`) and compiled into
+  `yue2` through `src/ace_writer.cpp`, whose stage loops follow them. Parts of
+  those headers are adapted from **ACE-Music/ACE-Music-V1-Flash**'s code,
+  Apache-2.0 (`src/ace/ACE-Music-V1-Flash.LICENSE`), and `langid.h` from
+  **langid.py** (Copyright (c) 2011 Marco Lui, BSD-2-Clause) and **py3langid**
+  (Copyright (c) 2021 Adrien Barbaresi, BSD-3-Clause, `src/ace/py3langid.LICENSE`).
+- **yyjson** (`src/ace/yyjson/`) — Copyright (c) 2020 YaoYuan, MIT, license text
+  at the head of `yyjson.h`. Those headers read the model's config with it.
 - **YuE2 reference inference** (`yue2_infer`, m-a-p) — the exact-boundary
   tiled decoding scheme is reimplemented from its documented math, not copied.
 
-All of the above are MIT (NumPy BSD-3-Clause, the SHA-256 public domain); their full license texts are included with the
+All of the above are MIT (NumPy BSD-3-Clause, the SHA-256 public domain, the parts of `src/ace/` named above
+Apache-2.0 and BSD); their full license texts are included with the
 respective upstream projects (`llama.cpp/LICENSE`, and the same permissive
 text for the smaller snippets — see each project's repository for the
 canonical copy). `convert/requirements.txt` additionally installs
@@ -69,3 +81,8 @@ DLLs (Windows); their license texts are in the archive's `licenses/` directory.
 - **[goldhub/YuE2-VAE-RS-x3](https://huggingface.co/goldhub/YuE2-VAE-RS-x3)**
   (Ruach Studio) — CC BY-NC 4.0. Non-commercial. An alternative decoder,
   trained from m-a-p/YuE2-Vae, that `yue2 vae` can read.
+- **ACE Music v1 Flash**, by [ACE Music](https://acemusic.ai) (`yue2 ace-score`; GGUFs at
+  [Serveurperso/ACE-Music-V1-Flash-GGUF](https://huggingface.co/Serveurperso/ACE-Music-V1-Flash-GGUF)) —
+  "ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement,
+  Copyright © 2026 TimeDomain, Inc. All Rights Reserved."
+  [The agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) — read it before use.
