@@ -60,9 +60,39 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   ready plan. `rewrite_caption` (default true): false makes the plan carry the
   caption as written. `score_sampling`: temperature, top_k, top_p. `language`: of the
   vocals, a code like `en`, forced in the plan; without it ACE's plan chooses.
-- Unknown keys, and `writers` beside `abc`, `abc_template`, `cfg_score`, `cot` other than
+- Unknown keys, and `writers` beside `abc` (but see "A given score"), `abc_template`, `cfg_score`, `cot` other than
   `full`, `handover` (its legs share one take's score), `--draft`: request errors, before
   anything loads, until a milestone lifts them.
+
+### A cast by section name
+
+The list above names single places in a song whose sections nobody knows before the score is
+written: "every verse is ACE's" can't be said in it. So `writers` may also be an object, one
+cast per phase:
+
+```json
+"writers": {
+  "score":    { "intro": "ace", "*": "yue2" },
+  "semantic": { "intro": "yue2", "verse": "ace", "chorus": "yue2", "bridge": "yue2", "bridge 2": "ace", "*": "yue2" }
+}
+```
+
+- A key is a section label as the score writes it, and means every section of that name.
+  `"verse 2"` is the second one only and goes before `"verse"`. `"*"` is any section not
+  named, default `"yue2"`; it is not "the next section" here. The order of the keys means nothing.
+- The two casts are independent. A phase left out is YuE2's.
+- The start of the score, header included, is written by whoever has `intro` (else `*`). If the
+  first section line is another section, that one's writer goes on from it. In the codes the
+  start belongs to the first section.
+- Each section is looked up as its label comes, so any number of turns, in any order.
+  Neighbouring sections of one writer are one turn.
+- A value may be an object, `{ "by": "ace", "lead_frames": 0 }`, in `semantic`. `frame` stays with the list.
+- `writers.json`, `YUE2_SCORE` and `YUE2_SEMANTIC` show the turns as with the list. A key that
+  matched no section is a warning and is listed as not reached.
+
+**A given score.** With `"abc"` only the semantic side is cast (list or object); a `score` in it is
+a request error. It is what an A/B test needs: one score, two casts. The codes are the same up to
+the first frame at which the casts differ.
 
 ## 3. Turn-taking on the score
 
