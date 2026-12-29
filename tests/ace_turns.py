@@ -12,10 +12,12 @@
 #	- a cast by section name is the list of entries that says the same;
 #	- one given score, two casts: the codes are the same up to the first turn that only one
 #	  writers.json has (writer and first frame), from the first frame on if they open with different writers, and every section is played by whom the cast names, in order;
+#	- a look for a section that has not begun yet leaves no trace in YuE2's codes;
+#	- a section of the lyrics that the score has no label for is found by its words;
 #	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
 #	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Eighteen runs, about four minutes on a desktop card. Exit 0 = every case held.
+# Twenty-two runs, about six minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -210,6 +212,33 @@ def main():
 	out = run("cast_c", {"semantic": {"*": "ace" if took[0]["codes"][0]["writer"] == "yue2" else "yue2"}}, frames=300, more=given)
 	first = split(took[0], json.loads(read(out, "writers.json")))
 	check(first == 0 and codes(out)[:25] != one[:25], "cast_a, cast_c: they open with different writers, first difference %d" % first)
+
+	# Bars of the accompaniment alone, which the score's clock does not count: the cursor looks for the section
+	# behind them too early, finds nothing, and nobody can tell from YuE2's codes that it has looked.
+	lines = score(yue2)
+	label = [i for i, line in enumerate(lines) if line == "%% %s" % names[-1]][-1]
+	solo = next(line for line in reversed(lines[:label]) if "|" in line)
+	late = {"abc": "\n".join(lines[:label] + ["V: Ins", solo] * 2 + lines[label:])}
+	pair = [run(name, {"semantic": c}, frames=4000, more=late) for name, c in (("late_a", {"*": "yue2"}), ("late_b", {odd: "ace"}))]
+	first = split(*(json.loads(read(out, "writers.json")) for out in pair))
+	one, other = (codes(out) for out in pair)
+	check("is not heard in" in logs["late_b"] and "is heard from" in logs["late_b"], "late_b: a look too early, then the place")
+	check(one[:first] == other[:first] and one[first:first + 25] != other[first:first + 25], "late_a, late_b: the same codes up to frame %d" % first)
+
+	# The last verse of the lyrics is a bridge now, and the score has no label for one.
+	words = {"abc": given["abc"], "lyrics": "[Bridge]".join(LYRICS.rsplit("[Verse]", 1))}
+	own = codes(run("bridge_alone", frames=4000, more=words))
+	out = run("bridge", {"semantic": {"bridge": "ace"}}, frames=4000, more=words)
+	w = json.loads(read(out, "writers.json"))
+	at = [e for e in w["entries"] if e["section"] == "bridge"]
+	turn = [c for c in w["codes"] if c["writer"] == "ace"]
+	check(len(at) == 1 and at[0]["found_by"] == "map" and len(turn) == 1 and turn[0]["placed_by"] == "cursor", "bridge: found by its words: %s" % at)
+	if turn:
+		first = turn[0]["first_frame"]
+		check(codes(out)[:first] == own[:first], "bridge: YuE2's codes as without \"writers\" up to frame %d" % first)
+		with open(os.path.join(out, "score_map.json"), encoding="utf-8") as f:
+			place = next(s for s in json.load(f)["sections"] if s["tag"] == "Bridge")
+		check([at[0]["line"], at[0]["bar"]] == [place["score_line"], place["bar"]], "bridge: line %d, bar %d as in score_map.json" % (at[0]["line"], at[0]["bar"]))
 
 	# The longest prefix of a list decides how many tokens are read at once, and that moves the
 	# logits a little: the same second song beside both makes the two alike.

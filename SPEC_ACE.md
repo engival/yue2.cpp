@@ -95,6 +95,23 @@ cast per phase:
 - Known limit: a section shorter than its `lead_frames`, or one the player skips, leaves the turn
   in progress one frame.
 
+**A section without a label.** YuE2 labels a score by its music: about three quarters of the songs with a `[Bridge]` have no
+`% bridge`. A name in `semantic` that met no label, or a list entry with `semantic` whose section did not come, is looked up in the score map's
+sections (`Runner::score_map_now`), tag and `nth`, in any case:
+
+- Its place is the map's note: a block and a bar in it, mostly in the middle of a stretch under another label. No label is written into
+  the score; YuE2 reads it unchanged.
+- It ends where the next lyric section or the next label begins, whichever is first. In a cast such a lyric section goes to whoever has
+  its tag's name, else `*`; in a list a `"*"` behind the entry is that place.
+- Pickup: when it begins in the last bar of a block and a label follows, that label is its own, not its end, unless another
+  lyric section begins there. In a cast that label's section goes with it.
+- Confidence below 0.5: not used; the warning gives the confidence.
+- The map runs only when a name needs it and the lyrics have it: other songs cost nothing and stay identical. It needs the cursor trace.
+- The clock has the bar, the cursor the notes from there on: the Vocal ones from the note itself, the accompaniment from the first bar that begins
+  with or behind it.
+- `writers.json`: `"found_by": "map"`, `bar`, `confidence`.
+- Not for `score`: where the words are is known when the score is written.
+
 **A given score.** With `"abc"` only the semantic side is cast (list or object); a `score` in it is
 a request error. It is what an A/B test needs: one score, two casts. The codes are the same up to
 the first turn, by writer and first frame, that only one of the two songs has: from frame 0 if they open with different writers.
@@ -167,6 +184,8 @@ the intro, YuE2 sings the song.
   fallback, with a warning: no cursor trace, or the section not found. `"frame": N` is
   obeyed as it stands, with a warning when the section is heard far from there. `writers.json` gives
   the clock, the place as measured on the way, the same in the finished song's trace, and the switch.
+- **A look leaves no trace.** While YuE2 is in turn its slot is saved before the cursor looks and put back byte for byte when the
+  section has not begun yet. Fed again, the song would go on from another rounding, and two casts would differ before their first difference.
 - **No room.** ACE without room for the score or for more codes leaves the rest to YuE2, with a warning.
   An error only when the whole song is ACE's and there is room for none of it.
 - Codes ACE drew and lost to a cut are in its state: a later turn of its reads the song anew.

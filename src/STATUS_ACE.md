@@ -153,7 +153,7 @@ YuE2 to ACE. `ace_perform` starts the writer's music stage, `ace_play` draws.
   turn plays to 25 frames past the bar, YuE2's cursor replays the song so far, and `section_frame` takes the first frame
   whose note lies in the section and in more than half of the 25 after it too. Codes from `lead_frames` (12) before it
   are dropped. Not found: 250 frames more, up to 750 past the bar, then the clock with a warning. A replay takes about 1.5 s
-  and empties YuE2's slot, which is prefilled again.
+  and empties YuE2's slot, which is prefilled again, or put back as it was when nothing is found yet ("A look leaves no trace").
 - The clock is used, with a warning, where there is no cursor (`--no-cursor-trace`) or the song is guided (`sections`
   with `against`): a guided song's branches cannot be moved back.
 - **Random streams.** ACE's draw for a frame has the frame's number, as in upstream, whoever played before it. YuE2's stream
@@ -248,7 +248,7 @@ Checked, AMD unless it says Arc:
 
 | | |
 |---|---|
-| `yue2-guidance` | 497 cases, 0 failures (the cast's choice of writer, its turns, drift, refusals) |
+| `yue2-guidance` | 0 failures (the cast's choice of writer, its turns, drift, refusals) |
 | `tests/ace_turns.py`, eighteen runs | pass; two casts on one score have the same codes up to the first turn only one of them has |
 | no `writers`: score, prefix and 500 codes of 4 requests | byte-identical to the build before `writers` |
 | the list: scores and whole songs' codes of 8 requests | byte-identical to the build before the cast |
@@ -263,6 +263,54 @@ job of a serial batch. The builds before the cast and before `writers` do the sa
 both. So an A/B pair needs two runs.
 
 A section shorter than its `lead_frames`, or one the player skips, leaves the turn in progress a single frame. It did not come up.
+
+### A look leaves no trace
+
+A look that found nothing yet used to empty YuE2's slot and prefill the song again. That is another rounding than the tokens left that were
+written one by one, so the codes went another way before the handover, and an A/B pair parted before its first
+difference. Now `place_turn` saves the slot (`Runner::slot_keep`, `slot_put_back`, shared with `score_map_now`) and puts it back; `q.next` is
+still pending and the next step is the one that would have come. The same when the turn turns out to have no codes (`code_turns_skip`).
+ACE's codes do not come from the slot, so nothing is saved in its turns. A list song with such a look in YuE2's turn can differ from an earlier build's.
+
+RX 7900 XTX, saving, replaying and putting back together, 112 KiB a token in host memory for that long:
+
+| song so far | | |
+|---|---|---|
+| 980 frames, prefix 1283 tokens | 0.42 s | 247 MiB |
+| 2158 frames, prefix 2852 | 1.05 s | 548 MiB |
+| 6434 frames (4:17), prefix 3434 | 2.45 s | 1079 MiB |
+
+At seven minutes that makes about 1.5 GiB.
+
+**What an unused cell holds decides on the rounding (7900 XTX).** Cleared cells keep their old K and V, and a prefill over them
+gives other codes than one over zeros or over other leftovers, though they are masked. Shown on a song whose slot is cleared after the score
+(`sections`): with the map made behind the clearing its codes differ from the first on, and with the cells zeroed in both runs
+they are the same. Hence:
+
+- A slot is put back exactly: the replay goes one cell past what it held, and the next step writes that one.
+- `codes_cast` makes the map before the slot is cleared for the semantic phase, not after.
+- When a turn of ACE's has been placed, YuE2 is fed the song over what the cursor's replay left. The replay reads a third head since the score map
+  was merged, and 4 of 8 list songs have other codes from the first such place on. Two casts in one build have the same replays there.
+
+### A section without a label
+
+`writers_want_map` compares the lyrics' tags with the names under `semantic` that no label met, and only then `Runner::codes_cast` makes the score map
+(0.4 to 0.6 s). `writers_map` makes entries of its sections: `mapped`, block line and bar, and per note of the score whether it is the
+section's, which is what `notes_frame` looks for in the cursor's trace. The clock is `score_end` of the score up to that bar.
+
+- **The pickup rule** (`MappedPlace::own`) came from the first song tried: its `[Bridge]` begins with two notes in the last bar under `% chorus`,
+  and the next line is `% verse`. Ended by that label it would have had one bar. The label is the bridge's own, and its section goes with it.
+- Tried on 15 stored scores with a `[Bridge]` and no `% bridge`: 14 placed, one refused (confidence 0.43). For 11 of the 14 the song itself is there to compare: at
+  the place, its lyric cursor, another attention head than the map's, sings the bridge's first line in all 11.
+
+| | |
+|---|---|
+| `yue2-guidance` | 542 cases, 0 failures |
+| `tests/ace_turns.py`, twenty-two runs | pass; among them a pair with a look too early, and a bridge without a label |
+| no `writers`, 500 codes of 4 requests | byte-identical to the build before `writers` |
+| a cast with a `bridge` to YuE2 that needs the map = the same without the key, 800 codes of 8 requests (6 given scores, YuE2's own, YuE2's with `sections`) | same |
+| the list, whole songs of 8 requests | 4 byte-identical to the build before the score map was merged, 4 not (below); same scores |
+| the experiment's cast on a score with an unlabelled bridge, `bridge` to YuE2 and to ACE | same score; the same codes up to 2140, where ACE's bridge begins, with a look too early at 2158 |
 
 ### Known limits
 

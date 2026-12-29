@@ -112,8 +112,8 @@ the graph split at layer 14; why that changes the rounding was not looked into.
 ## The score map before the first code
 
 `Runner::score_map_now(q, map)` makes the map as soon as the score is finished (`js.abc_ids`), for
-code that has to know where a lyric section is before the codes are sampled. Nothing calls it
-unless asked. It saves the song's slot, replays the prefix there and puts the slot back byte for byte. The logits
+code that has to know where a lyric section is before the codes are sampled. `writers` calls it when it has
+to find a section that the score has no label for (STATUS_ACE.md). It saves the song's slot, replays the prefix there and puts the slot back byte for byte. The logits
 of the last decode are lost: the next thing has to be a feed. It returns an error text; without a job
 that writes a trace that is "there is no cursor trace".
 
@@ -123,6 +123,8 @@ that writes a trace that is "there is no cursor trace".
   (own and given score), templates (holes, opening), `semantic_keep`, `cot` off, no words, `--parallel 4`, and the
   14 YuE2 runs of `tests/ace_turns.py`. Also two songs with `--draft`.
 - `score_map_now.json` = `score_map.json` in every word, place and confidence (23 songs with a map).
+- On a 7900 XTX (4 songs, 500 codes) three were the same and one was not, a song with `sections`: its slot is empty at that point,
+  and there the codes depend on what the emptied cells still hold (STATUS_ACE.md). `writers` makes the map before the slot is emptied.
 - 0.23 to 0.95 s a song, with two or three other runs on the card.
 
 ## Limits

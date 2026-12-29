@@ -1049,7 +1049,7 @@ build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash
   holds from the start, header included; without one YuE2 opens the score.
 - The model that is writing decides which section comes next and when. The request only decides
   who writes it. An entry whose section never comes is a warning, and `"reached": false` in `writers.json`:
-  a `[Bridge]` in the lyrics is often no `% bridge` in the score. Look at a score's
+  a `[Bridge]` in the lyrics is often no `% bridge` in the score (for the codes it is then looked up by its words, see "Cast the sections by name"). Look at a score's
   `% …` lines first, or name several sections.
 - `score_key` and `score_tempo` are forced whoever opens. When YuE2 opens, ACE's plan is written at its first
   turn and gets the key, tempo and metre of the score so far; a `plan` of yours that has
@@ -1127,6 +1127,14 @@ ACE opens the score and YuE2 writes the rest; YuE2 plays the opening, ACE every 
   neighbour before it has the same player: nothing changes hands there. For a `frame`, use the list.
 - **Where the codes change hands** is measured as with the list, but each section is expected as far ahead of its bar as the one
   before it was. That is also the place, with a warning, when the cursor doesn't find it (the list: 35 frames before the bar).
+- **A section the score has no label for.** Three songs of four with a `[Bridge]` have no `% bridge`. A name under `semantic` that no label
+  has is looked for among the `[Tag]` lines of the lyrics, in any case, and its words in the score (`score_map.json`, "Lyric and score
+  cursors"). It begins at the note for its first word, which can be in the middle of a line, and ends where the next section of the lyrics or the
+  next label begins. If it begins with a pickup right before a label, that label is taken for its own. A lyric section that ends it goes to
+  whoever has that tag's name, else `*`. The score stays as written. `writers.json` marks such a place
+  `"found_by": "map"`, with its line, its bar there (from 0) and the map's `confidence`; below 0.5 it is not used, and a warning says so. It takes about
+  half a second, only when a name needs it, and the cursor trace. `score` can't do this: the words' places are known when the score is written.
+  A list's entries with `semantic` are looked up the same way, by `section` and `nth`, and a `"*"` behind one is what follows it.
 - `writers.json` lists every section of the score under `entries`: who has it and, if `semantic` was cast, its bar by the score
   (`clock_frame`) and where it is heard (`cursor_frame`, once the cursor trace is made). `turns` and `codes` are as with the list. `cast` has your keys and how many sections each one met; one
   that met none is a warning.

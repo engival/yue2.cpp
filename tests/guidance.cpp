@@ -1293,6 +1293,111 @@ void run_cast()
 		check(first && again && got == "2 turns, met 1 2 0, note \"no\"", "cast: refused turns", got, "2 turns, met 1 2 0, note \"no\"");
 	}
 
+	// Sections without a label, by their words. 4/4 at 120: a bar is 50 frames.
+	{
+		//                   line 7                                          12
+		const std::string unnamed = head + "% verse\nV: Vocal\nc4|d4|\nV: Ins\nG4|A4|\n" "V: Vocal\ne4|f2 g2|\nV: Ins\nB4|C4|\n"
+		//   16                                             21
+			"% fill\nV: Vocal\na4|b4|\nV: Ins\nD4|E4|\n" "% verse\nV: Vocal\nc4|d4|\nV: Ins\nF4|G4|\n" "% outro\nV: Vocal\ne4|f4|\nV: Ins\nA4|B4|\n";
+		const ScoreNotes notes = score_notes(unnamed);
+		const auto       note  = [&](const char * bar) { return notes.byte_note[unnamed.find(bar)]; };
+		// Tag, nth, the bar it begins at (or a note in it), its block's line, bar, bars, confidence.
+		struct Section { const char * tag; int nth; int note; int line; int bar; int bars; float sure; };
+		const auto map_of = [&](const std::vector<Section> & sections)
+		{
+			ScoreMap map;
+			for (size_t i = 0; i < notes.begin.size(); i++) { map.sung.note.push_back((int) i); }
+			for (const Section & s : sections)
+			{
+				LyricSection l;
+				l.tag        = s.tag;
+				l.nth        = s.nth;
+				l.line       = (int) map.sections.size();
+				l.sung       = s.note;
+				l.confidence = s.sure;
+				l.score_line = s.line;
+				l.bar        = s.bar;
+				l.bars       = s.bars;
+				map.sections.push_back(l);
+			}
+			return map;
+		};
+		const int  e4 = note("e4|f2"), g2 = note("g2|"), a4 = note("a4|"), c4 = note("c4|d4|\nV: Ins\nF4");
+		const Section verse = { "Verse", 1, 0, 7, 0, 2, 1 }, bridge = { "Bridge", 1, e4, 11, 0, 2, 0.9f }, pickup = { "Bridge", 1, g2, 11, 1, 2, 0.9f },
+			middle = { "Chorus", 1, a4 + 1, 16, 1, 2, 0.8f }, second = { "Verse", 2, c4, 21, 0, 2, 1 };
+		const struct { const char * name; const char * writers; std::vector<Section> sections; std::string code_turns, notes; } maps[] = {
+			{ "up to a label", "{\"semantic\": {\"bridge\": \"ace\"}}", { verse, bridge, second }, "yue2 verse 1 0;ace bridge 1 65 (0.90);yue2 fill 1 165;", "" },
+			{ "up to a lyric section", "{\"semantic\": {\"BRIDGE 1\": \"ace\", \"fill\": \"ace\", \"chorus 1\": \"yue2\"}}", { verse, bridge, middle, second },
+			  "yue2 verse 1 0;ace bridge 1 65 (0.90);yue2 chorus 1 215 (0.80);", "" },
+			{ "from a pickup, over its own label", "{\"semantic\": {\"bridge\": \"ace\"}}", { verse, pickup, second },
+			  "yue2 verse 1 0;ace bridge 1 115 (0.90);yue2 verse 2 265;", "3: it has the words of the lyrics' [Bridge] 1;" },
+			{ "doubtful", "{\"semantic\": {\"bridge\": \"ace\"}}", { verse, { "Bridge", 1, e4, 11, 0, 2, 0.4f }, second }, "yue2 verse 1 0;",
+			  "[Bridge] 1 of the lyrics may begin at line 11, bar 1: confidence 0.40, below 0.5 it is not used" },
+			{ "not in the score", "{\"semantic\": {\"bridge\": \"ace\"}}", { verse, { "Bridge", 1, -1, 0, 0, 0, 0 }, second }, "yue2 verse 1 0;",
+			  "[Bridge] 1 of the lyrics is on no note of it" },
+			{ "the second of a name", "{\"semantic\": {\"bridge 2\": \"ace\"}}", { verse, bridge, { "Bridge", 2, a4 + 1, 16, 1, 2, 1 }, second },
+			  "yue2 verse 1 0;ace bridge 2 215 (1.00);yue2 verse 2 265;", "" },
+			{ "a list and its *", "[{\"section\": \"bridge\", \"semantic\": \"ace\"}, {\"section\": \"*\", \"semantic\": \"yue2\"}]", { verse, bridge, second },
+			  "yue2  0 0;ace bridge 1 65 (0.90);yue2 fill 1 165;", "" },
+			{ "a list, up to a lyric section", "[{\"section\": \"bridge\", \"semantic\": \"ace\"}, {\"section\": \"*\", \"semantic\": \"yue2\"}]", { verse, bridge, { "Chorus", 1, g2, 11, 1, 2, 0.8f } },
+			  "yue2  0 0;ace bridge 1 65 (0.90);yue2 chorus 1 115 (0.80);", "" },
+			{ "a list, over its own label", "[{\"section\": \"bridge\", \"semantic\": \"ace\"}, {\"section\": \"*\", \"semantic\": \"yue2\"}]", { verse, pickup, second },
+			  "yue2  0 0;ace bridge 1 115 (0.90);yue2 verse 2 265;", "" },
+			{ "a list out of order", "[{\"section\": \"verse\", \"nth\": 2, \"semantic\": \"ace\"}, {\"section\": \"bridge\", \"semantic\": \"yue2\"}]", { verse, bridge, second },
+			  "yue2  0 0;ace verse 2 265;", "[Bridge] 1 of the lyrics begins at line 11, bar 1: not behind entry 1" },
+		};
+		for (const auto & c : maps)
+		{
+			const json               writers = json::parse(c.writers);
+			std::vector<WriterEntry> list;
+			WriterCast               cast;
+			const std::string        err = writers.is_object() ? parse_cast(writers, cast) : parse_writers(writers, list);
+			check(err.empty(), "writers_map: parse", err, "");
+			WriterTurns    t   = writers_start(list, cast);
+			const ScoreMap map = map_of(c.sections);
+			writers_read(t, unnamed);
+			check(writers_want_map(t, map.sections), strf("writers_want_map(%s)", c.name).c_str(), "no", "yes");
+			writers_map(t, unnamed, notes, map);
+			std::string plays, said;
+			for (const CodeTurn & k : code_turns(t.entries, t.cast, score_end(unnamed)))
+			{
+				plays += strf("%s %s %d %d%s;", k.ace ? "ace" : "yue2", k.section.c_str(), k.nth, k.first,
+				              k.mapped ? strf(" (%.2f)", t.entries[(size_t) k.entry].sure).c_str() : "");
+			}
+			for (size_t i = 0; i < t.entries.size(); i++)
+			{
+				said += (t.entries[i].note.empty() ? "" : strf("%zu: %s;", i + 1, t.entries[i].note.c_str())) + t.entries[i].why;
+			}
+			for (const CastKey & key : t.cast.semantic) { said += key.why; }
+			check(plays == c.code_turns, strf("writers_map(%s)", c.name).c_str(), plays, c.code_turns);
+			check(said == c.notes, strf("writers_map(%s): notes", c.name).c_str(), said, c.notes);
+		}
+		WriterTurns labelled = writers_start({}, cast_of("{\"semantic\": {\"verse\": \"ace\", \"*\": \"ace\", \"solo\": \"ace\"}}"));
+		writers_read(labelled, unnamed);
+		check(!writers_want_map(labelled, map_of({ verse, bridge, second }).sections), "writers_want_map: every key has its labels", "yes", "no");
+
+		// The notes of a section that begins in the middle of a bar: of the accompaniment the bars from the next one on.
+		WriterTurns t = writers_start({}, cast_of("{\"semantic\": {\"bridge\": \"ace\"}}"));
+		writers_read(t, unnamed);
+		writers_map(t, unnamed, notes, map_of({ verse, pickup, { "Chorus", 1, a4 + 1, 16, 1, 2, 0.8f } }));
+		std::string of;
+		for (size_t i = 0; i < notes.begin.size(); i++)
+		{
+			of += t.entries[1].notes[i] ? unnamed.substr((size_t) notes.begin[i], 1) : "";
+		}
+		check(t.entries[1].label == "bridge" && of == "gaD", "writers_map: the notes from a pickup to the middle of a block", of, "gaD");
+		std::vector<float> rows;
+		for (const int n : { e4, e4, g2, a4 })
+		{
+			for (int i = 0; i < 20; i++)
+			{
+				rows.resize(rows.size() + CURSOR_COLUMNS, 0.0f);
+				rows[rows.size() - CURSOR_COLUMNS + CT_NOTE] = (float) n;
+			}
+		}
+		check(entry_frame(rows, unnamed, notes, t.entries[1]) == 40, "entry_frame", strf("%d", entry_frame(rows, unnamed, notes, t.entries[1])), "40");
+	}
+
 	// A section heard 100 frames ahead of the clock moves those behind it; two short ones stay apart.
 	{
 		WriterTurns t = writers_start({}, cast_of("{\"semantic\": {\"verse\": \"ace\", \"interlude\": {\"by\": \"ace\", \"lead_frames\": 90}}}"));

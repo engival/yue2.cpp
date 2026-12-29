@@ -158,6 +158,7 @@ static const int    CODES_LEAD       = 12;
 static const int    CODES_LOOK       = 25;
 static const int    CODES_LOOK_NEAR  = 50;      // as CODES_LOOK, where the section before was heard
 static const int    CODES_LOOK_STEP  = 250;
+static const float  MAP_SURE         = 0.5f;    // the score map's confidence in a section, to go by it
 static const int    CODES_LOOK_LIMIT = 750;
 // How far from where its section is heard an entry's own "frame" goes without a word.
 static const int    CODES_FAR        = 50;
@@ -313,6 +314,13 @@ struct WriterEntry
 	int         label_n = 0;
 	double      seconds = 0;      // where its first bar starts by the score's clock
 	int         cursor  = -1;     // of a cast: the frame at which the finished song's trace has it begin
+
+	// A section the score has no label for, found by its words (writers_map): `line` is its block's.
+	bool              mapped = false;
+	int               bar    = 0;        // the bar of the block it begins in
+	float             sure   = 0;        // the map's confidence
+	std::vector<char> notes  = {};       // per note of the score: whether it is the section's
+	std::string       why    = "";       // why it was not found that way
 };
 
 // "writers" as a cast by section name (SPEC_ACE §2). Its entries are made as the score's labels come.
@@ -322,6 +330,7 @@ struct CastKey
 	bool        ace  = false;
 	int         lead = CODES_LEAD;
 	int         met  = 0;         // the sections it decided on
+	std::string why  = "";        // why it met none, if the lyrics have it
 };
 
 struct WriterCast
@@ -1934,6 +1943,7 @@ struct CodeTurn
 	std::string section = "";     // that one's section, "" = none
 	int         nth    = 0;
 	int         line   = 0;       // the label's line, 0 = the score has none
+	bool        mapped = false;   // it has no label, its words are there
 	int         clock  = -1;      // where the score's clock has the section's first bar
 	int         cursor = -1;      // where the cursor's trace of the song has the section begin
 	int         heard  = -1;      // the same as measured on the way, which `first` is from
@@ -1942,7 +1952,8 @@ struct CodeTurn
 	int         ending = -1;      // YuE2's turn: the first frame at which it drew the song's end and went on
 	const char * by    = "clock"; // what `first` is from: "frame", "cursor", "clock", "start"
 
-	int stop() const { return look < 0 ? first : look; }
+	int         stop() const { return look < 0 ? first : look; }
+	std::string name() const { return strf(mapped ? "[%s] %d" : "%% %s %d", section.c_str(), nth); }
 };
 
 // Where a score ends by its clock.
@@ -1998,6 +2009,7 @@ static std::vector<CodeTurn> code_turns(std::vector<WriterEntry> & entries, cons
 		t.section = e.found ? e.label : e.section;
 		t.nth     = e.found ? e.label_n : e.nth;
 		t.line    = e.line;
+		t.mapped  = e.mapped;
 		t.clock   = e.found ? (int) llround(e.seconds * SEMANTIC_FPS) : -1;
 		t.first   = e.frame >= 0 ? e.frame : std::max(t.clock - SECTIONS_LEAD, 0);
 		t.by      = e.frame >= 0 ? "frame" : "clock";
@@ -2100,8 +2112,28 @@ static void code_turns_close(std::vector<CodeTurn> & turns, std::vector<WriterEn
 
 // The frame a section begins at, by the score cursor's trace (`rows`, CURSOR_COLUMNS each):
 // the first whose note is one of the section's, and so are most of the second from there on.
-// `line` = the section label's, 1-based; `start` = the first frame it can be at; -1 = the section has
-// no notes or was not played.
+// `of` says of each note of the score whether it is the section's; `start` = the first frame it can be at; -1 = the
+// section has no notes or was not played.
+static int notes_frame(const std::vector<float> & rows, const std::vector<char> & of, int start)
+{
+	const int  n    = (int) (rows.size() / CURSOR_COLUMNS);
+	const int  span = (int) SEMANTIC_FPS;
+	const auto in   = [&](int f)
+	{
+		const float at = rows[(size_t) f * CURSOR_COLUMNS + CT_NOTE];
+		return at >= 0 && at < (float) of.size() && of[(size_t) at] != 0;
+	};
+	int        held  = 0;       // frames of [f, f + span) in the section
+	int        found = -1;
+	for (int f = n - 1; f >= start; f--)
+	{
+		held += (int) in(f) - (f + span < n ? (int) in(f + span) : 0);
+		found = in(f) && held * 2 > span ? f : found;
+	}
+	return found;
+}
+
+// The same of the section whose label is on line `line`, 1-based.
 static int section_frame(const std::vector<float> & rows, const std::string & score, const ScoreNotes & notes, int line,
 	int start = 0)
 {
@@ -2115,28 +2147,289 @@ static int section_frame(const std::vector<float> & rows, const std::string & sc
 	{
 		return -1;
 	}
-	const size_t next  = score.compare(from, 2, "% ") == 0 ? from : score.find("\n% ", from);
-	const auto   note  = [&](size_t at)
+	const size_t      next = score.compare(from, 2, "% ") == 0 ? from : score.find("\n% ", from);
+	std::vector<char> of;
+	for (const int at : notes.begin)
 	{
-		return (int) (std::lower_bound(notes.begin.begin(), notes.begin.end(), (int) at) - notes.begin.begin());
-	};
-	const int    first = note(from);
-	const int    end   = next == std::string::npos ? (int) notes.begin.size() : note(next);
-	const int    n     = (int) (rows.size() / CURSOR_COLUMNS);
-	const int    span  = (int) SEMANTIC_FPS;
-	const auto   in    = [&](int f)
-	{
-		const float at = rows[(size_t) f * CURSOR_COLUMNS + CT_NOTE];
-		return at >= first && at < end;
-	};
-	int          held  = 0;       // frames of [f, f + span) in the section
-	int          found = -1;
-	for (int f = n - 1; f >= start; f--)
-	{
-		held += (int) in(f) - (f + span < n ? (int) in(f + span) : 0);
-		found = in(f) && held * 2 > span ? f : found;
+		of.push_back((size_t) at >= from && (size_t) at < next);
 	}
-	return found;
+	return notes_frame(rows, of, start);
+}
+
+// The same of an entry's section.
+static int entry_frame(const std::vector<float> & rows, const std::string & score, const ScoreNotes & notes, const WriterEntry & e,
+	int start = 0)
+{
+	return e.mapped ? notes_frame(rows, e.notes, start) : section_frame(rows, score, notes, e.line, start);
+}
+
+// SPEC_ACE §2, "A section without a label". A lyric section as the score map has it, where the score's
+// clock and the cursor can use it.
+struct MappedPlace
+{
+	const LyricSection * section;
+	int                  note;       // the Vocal note it begins on
+	size_t               at;         // that note's byte,
+	size_t               bar;        // and its bar's
+	size_t               own;        // the label right behind the block it begins at the end of: a pickup, the label is the section's own
+	size_t               label;      // the first label that is another section's; both npos = none
+};
+
+static MappedPlace mapped_place(const std::string & score, const ScoreNotes & notes, const ScoreMap & map, const LyricSection & s)
+{
+	MappedPlace p = { &s, map.sung.note[(size_t) s.sung], 0, 0, std::string::npos, std::string::npos };
+	p.at  = (size_t) notes.begin[(size_t) p.note];
+	p.bar = score.find_last_of("|\n", p.at) + 1;
+	const auto   label  = [&](size_t from) { const size_t nl = score.find("\n% ", from); return nl == std::string::npos ? nl : nl + 1; };
+	const bool   opens  = p.note == 0 || (size_t) notes.begin[(size_t) p.note - 1] < p.bar;      // its bar
+	const size_t block  = score.find("\nV: Vocal", p.at);
+	p.label = label(p.at);
+	if (p.label != std::string::npos && p.label < block && s.bar + 1 == s.bars && (s.bars > 1 || !opens))
+	{
+		p.own   = p.label;
+		p.label = label(p.own);
+	}
+	return p;
+}
+
+// Per note of the score: whether it is played from the place on. A block has the bars of one voice after
+// those of the other, so of the others it is the bars from there on, a bar that has begun not among them.
+static std::vector<char> notes_from(const std::string & score, const ScoreNotes & notes, const MappedPlace & p)
+{
+	const auto block = [&](size_t at) { const size_t v = score.rfind("\nV: Vocal", at); return v == std::string::npos ? 0 : v + 1; };
+	const auto bar   = [&](size_t at)      // of its voice in its block
+	{
+		const size_t from = score.find('\n', score.rfind("\nV:", at) + 1) + 1;
+		const size_t to   = score.find_last_of("|\n", at) + 1;
+		ScoreClock   c;
+		double       seconds;
+		return to <= from ? 0 : body_line_clock(score.substr(from, to - from), c, seconds);
+	};
+	const bool        begun = p.note > 0 && (size_t) notes.begin[(size_t) p.note - 1] >= p.bar;
+	const int         first = bar(p.at) + (int) begun;
+	std::vector<char> from;
+	for (size_t i = 0; i < notes.begin.size(); i++)
+	{
+		const size_t at = (size_t) notes.begin[i];
+		from.push_back(notes.voice[i] == "Vocal" ? (int) i >= p.note
+		               : block(at) != block(p.at) ? at > p.at : bar(at) >= first);
+	}
+	return from;
+}
+
+static std::string lower(std::string text)
+{
+	for (char & c : text) { c = (char) tolower((unsigned char) c); }
+	return text;
+}
+
+// The key for a lyric section, by its tag in any case; `unmet` = of those that no label has met, without "*".
+static CastKey * cast_find_tag(std::vector<CastKey> & keys, const LyricSection & s, bool unmet)
+{
+	for (const std::string & name : { lower(s.tag) + " " + std::to_string(s.nth), lower(s.tag), std::string("*") })
+	{
+		for (CastKey & key : keys)
+		{
+			if (lower(key.name) == name && !(unmet && (key.met > 0 || name == "*"))) { return &key; }
+		}
+	}
+	return nullptr;
+}
+
+// A list's entry that has neither come nor a frame, and the lyric section it names.
+static bool entry_unmet(const WriterEntry & e)
+{
+	return !e.found && e.frame < 0 && !e.section.empty() && e.section != "*";
+}
+static bool entry_names(const WriterEntry & e, const LyricSection & s)
+{
+	return lower(e.section) == lower(s.tag) && e.nth == s.nth;
+}
+
+// Whether a section is asked for at the codes that the score has no label for and the lyrics have.
+static bool writers_want_map(WriterTurns & t, const std::vector<LyricSection> & sections)
+{
+	return std::any_of(sections.begin(), sections.end(), [&](const LyricSection & s)
+	{
+		return cast_find_tag(t.cast.semantic, s, true) != nullptr ||
+		       std::any_of(t.entries.begin(), t.entries.end(), [&](const WriterEntry & e) { return !t.cast.on && entry_unmet(e) && entry_names(e, s); });
+	});
+}
+
+// Finds those sections by their words. In a cast they become entries among the others, and what follows one, the next lyric
+// section or the next label, takes the codes from it. In a list the entry gets its place, and a "*" behind it that one.
+// The score, and who wrote it, stay as they are.
+static void writers_map(WriterTurns & t, const std::string & score, const ScoreNotes & notes, const ScoreMap & map)
+{
+	std::vector<MappedPlace> places;         // the sections to rely on, in the score's order
+	for (const LyricSection & s : map.sections)
+	{
+		if (s.sung >= 0 && s.confidence >= MAP_SURE)
+		{
+			places.push_back(mapped_place(score, notes, map, s));
+		}
+	}
+	std::stable_sort(places.begin(), places.end(), [](const MappedPlace & a, const MappedPlace & b) { return a.at < b.at; });
+	for (MappedPlace & p : places)
+	{
+		// The label behind a pickup is another section's after all, if that one begins with it, or before.
+		const auto n = std::find_if(places.begin(), places.end(), [&](const MappedPlace & x) { return x.at > p.at; });
+		if (p.own != std::string::npos && n != places.end() && std::min(score.find('|', p.own), score.size()) >= n->at)
+		{
+			p.label = p.own;
+			p.own   = std::string::npos;
+		}
+	}
+	const auto line_of = [&](size_t at) { return 1 + (int) std::count(score.begin(), score.begin() + (std::ptrdiff_t) at, '\n'); };
+	const auto behind  = [&](const MappedPlace & p) -> const MappedPlace *      // the section that ends it, nullptr = a label or none does
+	{
+		for (const MappedPlace & n : places)
+		{
+			if (n.at > p.at) { return n.at < p.label ? &n : nullptr; }
+		}
+		return nullptr;
+	};
+	const auto fill = [&](WriterEntry & e, const MappedPlace & p)
+	{
+		e.found   = true;
+		e.mapped  = true;
+		e.line    = p.section->score_line;
+		e.bar     = p.section->bar;
+		e.sure    = p.section->confidence;
+		e.label   = lower(p.section->tag);
+		e.label_n = p.section->nth;
+		e.seconds = score_end(score.substr(0, p.bar));
+		e.notes   = notes_from(score, notes, p);
+		const MappedPlace *     n     = behind(p);
+		const std::vector<char> after = n != nullptr ? notes_from(score, notes, *n) : std::vector<char>(e.notes.size(), 0);
+		for (size_t i = 0; i < e.notes.size(); i++)
+		{
+			e.notes[i] = e.notes[i] && !after[i] && (size_t) notes.begin[i] < p.label;
+		}
+	};
+	const auto place_of = [&](const LyricSection & s, std::string & why) -> const MappedPlace *
+	{
+		for (const MappedPlace & p : places)
+		{
+			if (p.section == &s) { return &p; }
+		}
+		why = strf("[%s] %d of the lyrics %s", s.tag.c_str(), s.nth, s.sung < 0 ? "is on no note of it"
+		           : strf("may begin at line %d, bar %d: confidence %.2f, below %.1f it is not used", s.score_line, s.bar + 1, s.confidence, MAP_SURE).c_str());
+		return nullptr;
+	};
+
+	if (!t.cast.on)
+	{
+		for (size_t i = 0; i < t.entries.size(); i++)
+		{
+			WriterEntry & e = t.entries[i];
+			const auto    s = std::find_if(map.sections.begin(), map.sections.end(), [&](const LyricSection & x) { return entry_names(e, x); });
+			const MappedPlace * p = entry_unmet(e) && s != map.sections.end() ? place_of(*s, e.why) : nullptr;
+			if (p == nullptr)
+			{
+				continue;
+			}
+			for (size_t k = 0; k < t.entries.size() && e.why.empty(); k++)
+			{
+				const WriterEntry & o = t.entries[k];
+				if (o.found && k != i && (k < i) != (std::make_pair(o.line, o.bar) < std::make_pair(p->section->score_line, p->section->bar)))
+				{
+					e.why = strf("[%s] %d of the lyrics begins at line %d, bar %d: not %s entry %zu", s->tag.c_str(), s->nth,
+					             p->section->score_line, p->section->bar + 1, k < i ? "behind" : "before", k + 1);
+				}
+			}
+			if (!e.why.empty())
+			{
+				continue;
+			}
+			fill(e, *p);
+			if (!t.turns.empty() && e.ace != (i > 0 && t.entries[i - 1].ace))
+			{
+				writer_note(e, "the score has no label for it, so only the codes change hands");
+			}
+			if (i + 1 == t.entries.size() || t.entries[i + 1].section != "*")
+			{
+				continue;
+			}
+			WriterEntry &       any = t.entries[i + 1];
+			const MappedPlace * n   = behind(*p);
+			if (n != nullptr)
+			{
+				fill(any, *n);
+			} else if (p->label != std::string::npos) {
+				const std::string before = score.substr(0, p->label);
+				any.found   = true;
+				any.line    = line_of(p->label);
+				any.label   = score.substr(p->label + 2, score.find('\n', p->label) - p->label - 2);
+				any.seconds = score_end(before);
+				for (size_t at = before.find("\n% " + any.label + "\n"); at != std::string::npos; at = before.find("\n% " + any.label + "\n", at + 1))
+				{
+					any.label_n++;
+				}
+				any.label_n++;
+			}
+			any.note = any.found ? "" : any.note;
+		}
+		return;
+	}
+
+	std::vector<std::pair<const MappedPlace *, CastKey *>> met;
+	for (const LyricSection & s : map.sections)
+	{
+		CastKey *           key = cast_find_tag(t.cast.semantic, s, true);
+		const MappedPlace * p   = key == nullptr ? nullptr : place_of(s, key->why);
+		if (p != nullptr && std::none_of(met.begin(), met.end(), [&](const std::pair<const MappedPlace *, CastKey *> & m) { return m.first->at == p->at; }))
+		{
+			met.push_back({ p, key });
+		}
+	}
+	const auto label_at = [&](size_t at) -> WriterEntry *
+	{
+		for (WriterEntry & e : t.entries)
+		{
+			if (!e.mapped && at != std::string::npos && e.line == line_of(at)) { return &e; }
+		}
+		return nullptr;
+	};
+	std::vector<WriterEntry> added;
+	const auto               add = [&](const MappedPlace & p, bool ace, int lead)
+	{
+		WriterEntry e;
+		fill(e, p);
+		e.section = e.label;
+		e.nth     = e.label_n;
+		e.codes   = ace;
+		e.lead    = lead;
+		for (const WriterEntry & l : t.entries) { e.ace = l.line < e.line ? l.ace : e.ace; }
+		added.push_back(e);
+	};
+	for (const auto & m : met)
+	{
+		add(*m.first, m.second->ace, m.second->lead);
+		m.second->met++;
+		m.second->why.clear();
+		if (WriterEntry * own = label_at(m.first->own))
+		{
+			own->codes = m.second->ace;
+			writer_note(*own, strf("it has the words of the lyrics' [%s] %d", m.first->section->tag.c_str(), m.first->section->nth));
+		}
+	}
+	for (const auto & m : met)
+	{
+		const MappedPlace * n = behind(*m.first);
+		if (n == nullptr || std::any_of(added.begin(), added.end(), [&](const WriterEntry & e) { return e.line == n->section->score_line && e.bar == n->section->bar; }))
+		{
+			continue;
+		}
+		const WriterEntry * own = label_at(n->own);
+		const CastKey *     key = cast_find_tag(t.cast.semantic, *n->section, false);
+		add(*n, own != nullptr ? own->codes : key != nullptr && key->ace, own != nullptr ? own->lead : key != nullptr ? key->lead : CODES_LEAD);
+	}
+	t.entries.insert(t.entries.end(), added.begin(), added.end());
+	std::stable_sort(t.entries.begin(), t.entries.end(), [](const WriterEntry & a, const WriterEntry & b)
+	{
+		return std::make_pair(a.line, a.bar) < std::make_pair(b.line, b.bar);
+	});
 }
 
 // The semantic step each found entry swaps at: `lead_frames` before the bar line
@@ -2988,6 +3281,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		{
 			cast.push_back({ { "phase", pen ? "score" : "semantic" }, { "section", key.name }, { "writer", key.ace ? "ace" : "yue2" },
 			                 { "reached", key.met > 0 }, { "sections", key.met } });
+			if (!key.why.empty())
+			{
+				cast.back()["note"] = key.why;
+			}
 		}
 	}
 	json entries = json::array();
@@ -3007,9 +3304,15 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 				entries.back()["frame"] = at(e.frame);
 			}
 		}
-		if (!e.note.empty())
+		if (e.mapped)
 		{
-			entries.back()["note"] = e.note;
+			entries.back()["found_by"]   = "map";
+			entries.back()["bar"]        = e.bar;
+			entries.back()["confidence"] = std::round((double) e.sure * 1000) / 1000;
+		}
+		if (!e.note.empty() || !e.why.empty())
+		{
+			entries.back()["note"] = e.note.empty() ? e.why : e.note;
 		}
 	}
 	json turns = json::array();
@@ -3036,6 +3339,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 			                  { "first_frame", c.first }, { "last_frame", c.last },
 			                  { "clock_frame", at(c.clock) }, { "heard_frame", at(c.heard) }, { "cursor_frame", at(c.cursor) },
 			                  { "placed_by", c.entry < 0 || c.section.empty() ? json(nullptr) : json(c.by) } });
+			if (c.mapped)
+			{
+				spans.back()["found_by"] = "map";
+			}
 			if (c.ending >= 0)
 			{
 				spans.back()["wanted_end_frame"] = c.ending;
@@ -5574,7 +5881,7 @@ struct Runner
 	std::string ace_begin(JobState & js, const std::string & opening);
 	// SPEC_ACE §4: ACE's turn at the codes, its room for them known after the first.
 	void        code_turn_due(Seq & q);
-	void        codes_cast(JobState & js);
+	void        codes_cast(Seq & q);
 	bool        place_turn(Seq & q, CodeTurn & next);
 	std::vector<llama_token> song_tokens(const Seq & q, size_t codes) const;
 	void        ace_codes(Seq & q, const std::vector<llama_token> & unfed);
@@ -5652,6 +5959,8 @@ struct Runner
 	std::string   cursor_replay(Seq & q, std::vector<float> & rows);
 	std::string   cursor_replay(Seq & q, const std::vector<llama_token> & feed, int first, std::vector<float> & rows);
 	std::string   score_map_now(Seq & q, ScoreMap & out);
+	std::string   slot_keep(const Seq & q, std::vector<uint8_t> & kept);
+	void          slot_put_back(const Seq & q, const std::vector<uint8_t> & kept);
 	void          score_map_test(Seq & q);
 
 	void        run();
@@ -6502,11 +6811,26 @@ void Runner::semantic_done(Seq & q, bool closed)
 }
 
 // The score is there: whose turn it is at the codes, and which places are to be measured.
-void Runner::codes_cast(JobState & js)
+void Runner::codes_cast(Seq & q)
 {
+	JobState & js = (*states)[q.job];
 	if ((!codes_want_ace(js.req) && js.req.cast.semantic.empty()) || !js.runaway.trigger.empty())
 	{
 		return;
+	}
+	if (codes_want_ace(js.req) && writers_want_map(js.writers, lyric_sections(js.words)))
+	{
+		const double      t0 = now_seconds();
+		ScoreMap          map;
+		const std::string why = score_map_now(q, map);
+		status_clear();
+		if (why.empty())
+		{
+			writers_map(js.writers, cursor->score(), cursor->notes(), map);
+			printf("%sscore map: read in %.2f s for sections without a label\n", js.tag.c_str(), now_seconds() - t0);
+		} else {
+			fprintf(stderr, "%swarning: \"writers\": sections without a label cannot be looked up by their words: %s\n", js.tag.c_str(), why.c_str());
+		}
 	}
 	js.codes = code_turns(js.writers.entries, js.writers.cast, score_end(js.abc_text));
 	std::string by_clock;      // the places that cannot be measured
@@ -6523,7 +6847,7 @@ void Runner::codes_cast(JobState & js)
 		{
 			turn.look = turn.clock + CODES_LOOK;
 		} else {
-			by_clock += strf("%s%% %s %d", by_clock.empty() ? "" : ", ", turn.section.c_str(), turn.nth);
+			by_clock += (by_clock.empty() ? "" : ", ") + turn.name();
 		}
 	}
 	if (!by_clock.empty())
@@ -6583,7 +6907,7 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 
 	if (js.req.has_writers)
 	{
-		codes_cast(js);
+		codes_cast(q);
 		ace_done(js);
 	}
 
@@ -7382,7 +7706,7 @@ void Runner::enter(Seq & q, int job)
 		js.writers = writers_start(js.req.writers, js.req.cast);
 		writers_read(js.writers, js.abc_text + "\n");
 		js.writers.turns.clear();
-		codes_cast(js);
+		codes_cast(q);
 		ace_done(js);
 		if (!js.codes.empty() && js.codes[0].ace)
 		{
@@ -7772,21 +8096,40 @@ std::vector<llama_token> Runner::song_tokens(const Seq & q, size_t codes) const
 // SPEC_ACE §4. The players run ahead of the score's clock, by a second or two at the start and
 // more later on. So the writer in turn plays into the section that gives the codes to the other
 // one, the score cursor says where in `history` that section begins, and the codes from just
-// before there on go. False = it has not begun yet: play on. The slot is empty after this.
+// before there on go: the slot is empty then. False = the writer in turn plays on, as the section has not
+// begun yet or gets no codes. Nobody can tell that from YuE2's codes: its slot is as it was. (ACE's do
+// not come from the slot.)
 bool Runner::place_turn(Seq & q, CodeTurn & next)
 {
-	JobState &         js = (*states)[q.job];
-	std::vector<float> rows;
-	const std::string  why   = cursor_replay(q, rows);
+	JobState &           js   = (*states)[q.job];
+	const bool           back = !js.codes[js.code_turn].ace;
+	const llama_pos      pos  = q.pos;
+	const double         t0   = now_seconds();
+	std::vector<uint8_t> kept;
+	std::vector<float>   rows;
+	std::string          why = back ? slot_keep(q, kept) : "";
+	why = why.empty() ? cursor_replay(q, rows) : why;
+	const auto play_on_as_before = [&]
+	{
+		if (back)
+		{
+			slot_put_back(q, kept);
+			q.pos = pos;
+		}
+	};
 	// A cast's sections come in the order of the score: not before the one in progress.
 	const bool         cast  = js.writers.cast.on;
-	const int          found = why.empty() ? section_frame(rows, cursor->score(), cursor->notes(), next.line,
+	const int          found = why.empty() ? entry_frame(rows, cursor->score(), cursor->notes(), js.writers.entries[(size_t) next.entry],
 		cast ? js.codes[js.code_turn].first : 0) : -1;
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
 	q.pos = 0;
 	if (why.empty() && found < 0 && next.look < next.limit && (int) q.history.size() < s_sem.max_tokens - 1)
 	{
 		next.look += CODES_LOOK_STEP;
+		play_on_as_before();
+		status_clear();
+		printf("%ssemantic: %s is not heard in %zu frames, %s plays on (%.2f s, %.0f MiB kept)\n", js.tag.c_str(),
+		       next.name().c_str(), q.history.size(), back ? "YuE2" : "ACE Music", now_seconds() - t0, (double) kept.size() / 1048576);
 		return false;
 	}
 	next.look = -1;
@@ -7801,6 +8144,11 @@ bool Runner::place_turn(Seq & q, CodeTurn & next)
 	if (cast && found >= 0)
 	{
 		code_turns_drift(js.codes, js.writers.entries, js.code_turn + 1);
+	}
+	if (back && code_turns_skip(js.codes, js.writers.entries, js.code_turn, next.first))
+	{
+		play_on_as_before();
+		return false;
 	}
 	q.history.resize(std::min(q.history.size(), (size_t) next.first));
 	if (js.codes[js.code_turn].ending >= (int) q.history.size())
@@ -7821,11 +8169,11 @@ bool Runner::place_turn(Seq & q, CodeTurn & next)
 	}
 	if (found < 0)
 	{
-		fprintf(stderr, "%swarning: \"writers\": the codes change hands at %% %s %d by the score's clock, frame %d: %s\n",
-		        js.tag.c_str(), next.section.c_str(), next.nth, next.first, why.empty() ? "it is not heard to begin" : why.c_str());
+		fprintf(stderr, "%swarning: \"writers\": the codes change hands at %s by the score's clock, frame %d: %s\n",
+		        js.tag.c_str(), next.name().c_str(), next.first, why.empty() ? "it is not heard to begin" : why.c_str());
 	} else {
-		printf("%ssemantic: %% %s %d is heard from frame %d on, the score has it at %d: the codes change hands at %d\n",
-		       js.tag.c_str(), next.section.c_str(), next.nth, found, next.clock, next.first);
+		printf("%ssemantic: %s is heard from frame %d on, the score has it at %d: the codes change hands at %d\n",
+		       js.tag.c_str(), next.name().c_str(), found, next.clock, next.first);
 	}
 	return true;
 }
@@ -7838,11 +8186,8 @@ void Runner::code_turn_due(Seq & q)
 	std::vector<llama_token> unfed = { q.next };
 	if (next.look >= 0)
 	{
-		const bool placed = place_turn(q, next);
-		if (!placed)
+		if (!place_turn(q, next))
 		{
-			const std::vector<llama_token> tokens = song_tokens(q, q.history.size() - 1);
-			feed_tokens(q, tokens, tokens.size(), "the song so far");
 			return;
 		}
 		unfed = song_tokens(q, q.history.size());
@@ -7954,7 +8299,7 @@ std::string Runner::ace_play_turn(Seq & q, const std::vector<llama_token> & unfe
 	}
 	status_clear();
 	printf("%ssemantic: ACE Music played from %s: %d frames up to %d, %.1f s%s\n", js.tag.c_str(),
-	       turn.section.empty() ? "the start" : strf("%% %s %d", turn.section.c_str(), turn.nth).c_str(),
+	       turn.section.empty() ? "the start" : turn.name().c_str(),
 	       q.step - (int) begun, q.step, now_seconds() - t0, ended ? ", and ended the song" : "");
 	if (over)
 	{
@@ -8049,8 +8394,8 @@ void Runner::ace_done(JobState & js)
 		{
 			if (key.met == 0 && key.name != "*")
 			{
-				fprintf(stderr, "%swarning: \"writers\": \"%s\" in \"%s\" is no section of this score\n", js.tag.c_str(),
-				        key.name.c_str(), keys == &js.writers.cast.score ? "score" : "semantic");
+				fprintf(stderr, "%swarning: \"writers\": \"%s\" in \"%s\" is no section of this score%s\n", js.tag.c_str(),
+				        key.name.c_str(), keys == &js.writers.cast.score ? "score" : "semantic", key.why.empty() ? "" : ("; " + key.why).c_str());
 			}
 		}
 	}
@@ -8058,9 +8403,10 @@ void Runner::ace_done(JobState & js)
 	{
 		if (!e.found && e.note.empty())
 		{
-			fprintf(stderr, "%swarning: \"writers\": the score has no %s where that entry could take effect\n",
+			fprintf(stderr, "%swarning: \"writers\": the score has no %s where that entry could take effect%s\n",
 			        js.tag.c_str(), e.section == "*" ? "section for \"*\""
-			                                         : strf("%% %s %d", e.section.c_str(), e.nth).c_str());
+			                                         : strf("%% %s %d", e.section.c_str(), e.nth).c_str(),
+			        e.why.empty() ? "" : ("; " + e.why).c_str());
 		}
 	}
 	const VocalBars vocal = vocal_bars(js.abc_text);
@@ -8599,7 +8945,8 @@ std::string Runner::cursor_replay(Seq & q, const std::vector<llama_token> & feed
 // nothing to map is empty. The slot is saved, used for the replay and put back byte for byte: a prefix
 // fed again would not do, because a score written token by token leaves other rounding behind than the
 // same tokens in one batch. The logits of the last decode are gone, so call it where the next thing
-// is a feed. It needs the cursor, which run() has only for a job that writes a trace.
+// is a feed, and before the slot is cleared for one: on some cards the rounding depends on what cleared cells still
+// hold. It needs the cursor, which run() has only for a job that writes a trace.
 std::string Runner::score_map_now(Seq & q, ScoreMap & out)
 {
 	const JobState & js = (*states)[q.job];
@@ -8613,6 +8960,27 @@ std::string Runner::score_map_now(Seq & q, ScoreMap & out)
 		return "";
 	}
 	std::vector<uint8_t> kept;
+	std::string          why = slot_keep(q, kept);
+	if (!why.empty())
+	{
+		return why;
+	}
+	const std::vector<llama_token> prefix = semantic_prefix(js.prefix_abc, js.abc_ids);
+	std::vector<float>             rows;
+	why = cursor_replay(q, prefix, (int) prefix.size() - 1, rows);
+	if (why.empty())
+	{
+		out = score_map(*cursor, js.words);
+	}
+	slot_put_back(q, kept);
+	return why;
+}
+
+// A copy of what the song's slot holds, empty when that is nothing, and back into the slot byte for byte, so that
+// the song goes on as if the slot had not been used in between. Returns an error, empty when it is made.
+std::string Runner::slot_keep(const Seq & q, std::vector<uint8_t> & kept)
+{
+	kept.clear();
 	if (llama_memory_seq_pos_max(mem, q.slot) >= 0)
 	{
 		kept.resize(llama_state_seq_get_size(ctx, q.slot));
@@ -8621,19 +8989,16 @@ std::string Runner::score_map_now(Seq & q, ScoreMap & out)
 			return "the song's cache could not be saved";
 		}
 	}
-	const std::vector<llama_token> prefix = semantic_prefix(js.prefix_abc, js.abc_ids);
-	std::vector<float>             rows;
-	const std::string              why = cursor_replay(q, prefix, (int) prefix.size() - 1, rows);
-	if (why.empty())
-	{
-		out = score_map(*cursor, js.words);
-	}
+	return "";
+}
+
+void Runner::slot_put_back(const Seq & q, const std::vector<uint8_t> & kept)
+{
 	llama_memory_seq_rm(mem, q.slot, -1, -1);
 	if (!kept.empty() && llama_state_seq_set_data(ctx, kept.data(), kept.size(), q.slot) != kept.size())
 	{
-		die("%sthe song's cache could not be put back after the score map", js.tag.c_str());
+		die("%sthe song's cache could not be put back", (*states)[q.job].tag.c_str());
 	}
-	return why;
 }
 
 // YUE2_TEST_SCORE_MAP=1, for tests: makes the map before the first code of every song and
@@ -8702,17 +9067,17 @@ void Runner::cursor_trace(Seq & q)
 	std::vector<WriterEntry> & entries = js.writers.entries;
 	for (size_t i = 0, start = 0; i < entries.size() && js.writers.cast.on; i++)
 	{
-		entries[i].cursor = section_frame(rows, cursor->score(), cursor->notes(), entries[i].line, (int) start);
+		entries[i].cursor = entry_frame(rows, cursor->score(), cursor->notes(), entries[i], (int) start);
 		start             = entries[i].cursor < 0 ? start : (size_t) entries[i].cursor;
 	}
 	for (CodeTurn & t : js.codes)
 	{
-		t.cursor = js.writers.cast.on && t.entry >= 0 ? entries[(size_t) t.entry].cursor
-		           : section_frame(rows, cursor->score(), cursor->notes(), t.line);
+		t.cursor = t.entry < 0 ? -1 : js.writers.cast.on ? entries[(size_t) t.entry].cursor
+		           : entry_frame(rows, cursor->score(), cursor->notes(), entries[(size_t) t.entry]);
 		if (t.cursor >= 0)
 		{
-			printf("%scursor:   %% %s %d begins at frame %d; the score has it at %d, and %s from %d on\n", js.tag.c_str(),
-			       t.section.c_str(), t.nth, t.cursor, t.clock, t.ace ? "ACE Music played" : "YuE2 sang", t.first);
+			printf("%scursor:   %s begins at frame %d; the score has it at %d, and %s from %d on\n", js.tag.c_str(),
+			       t.name().c_str(), t.cursor, t.clock, t.ace ? "ACE Music played" : "YuE2 sang", t.first);
 			if (std::string(t.by) == "frame" && std::abs(t.cursor - t.first) > CODES_FAR)
 			{
 				fprintf(stderr, "%swarning: \"writers\" entry %d: its \"frame\" %d is %.1f s %s where %% %s %d is heard\n", js.tag.c_str(),
