@@ -101,11 +101,33 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
 
 ## 4. ACE in the semantic phase
 
-An entry with `"semantic": "ace"`: from that section's first frame (the clock and
-`lead_frames` of SPEC_SECTIONS) ACE gets its prompt, plan, the whole score and all
-codes so far, and samples with its own recipe until the next entry's frame. YuE2
-is then fed the codes ACE wrote. `semantic.npy` is one stream; `result.json` lists
-the frame spans.
+An entry with `"semantic": "ace"`: from that section's first frame ACE writes the
+codes, until the next entry that gives them to YuE2. The use this is for: ACE plays
+the intro, YuE2 sings the song.
+
+- **What ACE reads:** its prompt, the plan, the whole finished score, `</abc>` and
+  the codes so far, whoever wrote them, in one fresh prefill at its first turn (the
+  score's state has seen the lines in another order). The prefix is upstream's, plan
+  and all, so that a song given to ACE whole has am-synth's codes. A song without an
+  ACE score turn has its plan written now, against the score's header.
+- **What it samples:** its own recipe, its own seed stream, as upstream's music stage.
+  A later turn goes on from its state; it is fed the codes YuE2 wrote meanwhile.
+- **YuE2** is fed ACE's codes as if it had drawn them; its history, penalty window and
+  random stream go on. How the stream is counted over frames it did not draw is written
+  down in STATUS.
+- **The end token** is barred while an entry that changes the writer is still to come, for
+  either model. An entry whose frame is never reached (`--max-semantic`) is a warning.
+- **When.** By default the score's clock: the section's first bar, `lead_frames` before it.
+  Players drift from that clock, so an entry may say `"frame": N` instead of trusting it
+  (semantic only; the score still turns at the section). For every turn, `writers.json`
+  gives the frame it was made at and the frame where the lyric cursor's trace found the
+  section to begin, so that the drift can be seen and corrected.
+- Refused, before anything loads: `semantic_keep`, `cfg_scale` other than 1, `guidance`,
+  and `--draft` beside an ACE semantic turn, until one of them is wanted.
+- `sections` go on applying to YuE2's frames.
+- ACE's model stays loaded from the score to its last semantic turn when it has both, and is
+  freed before the NAR.
+- `semantic.npy` is one stream; `writers.json` lists the spans.
 
 ## 5. Blended guidance
 
@@ -122,7 +144,7 @@ those of SPEC_GUIDANCE. Details when milestone 3 has been heard.
 |---|---|---|
 | 1 | Vendored model, `ace_writer`, `yue2 ace-score --request R.json --artifacts DIR`: ACE writes plan + score alone | token-identical plan and score to acemusic.cpp's `am-synth` with `"music": false`, same ggml, same device, same seed, 3 requests; every existing test unchanged; a build with `-DYUE2_ACE=OFF` works |
 | 2 | `writers` with `score`, both directions | no `writers`: bit-identical. ACE's part of a mixed score identical to ACE alone up to the handover (YuE2's likewise). `writers` that give every section to YuE2 = no `writers`; every section to ACE = `ace-score`. A handover and back gives a score that parses, with no bar lost at the seams and voices, `L:` and key unchanged across them |
-| 3 | `semantic` in `writers` | codes ACE writes from a history equal those of a fresh prefill of the same history fed in the same order (another order moves ACE's logits by up to 0.07) |
+| 3 | `semantic` in `writers` | score and codes both ACE's for the whole song = am-synth's `--tokens`, same device and ggml, 2 songs. No semantic turn: bit-identical. YuE2's codes before the first handover = its own alone; a turn resumed = the same turn after a fresh prefill fed in the same order. ACE intro then YuE2: every lyric line sung (ASR), no jump in level or gap at the seam |
 | 4 | Blend | `w = 0` bit-identical to YuE2 alone |
 
 Memory: both models fit a 24 GB card together (2.3 GB Q8 + 3.9 GB BF16). ACE's is
