@@ -33,8 +33,13 @@ one checkpoint) and [`m-a-p/YuE2-Vae`](https://huggingface.co/m-a-p/YuE2-Vae)
 (the decoder), both CC BY-NC 4.0 — see the Quick start. Code is MIT; NOTICE.md
 has the lineage.
 
-Optionally a second model writes the score: `yue2 ace-score` runs the language model of
-ACE Music v1 Flash, by [ACE Music](https://acemusic.ai) ("Let ACE Music write the score").
+Optionally a second model joins in: the language model of ACE Music v1 Flash, by
+[ACE Music](https://acemusic.ai). It can write the score, or sections of it, and sing whole songs or
+single sections, in languages YuE2 can't sing too, while YuE2 renders the sound ("Let ACE Music write the score" and
+the three parts behind it).
+
+**Recipes:** [keep an intro you like and let YuE2 or ACE sing the rest](docs/COOKBOOK_KEEP_INTRO.md) ·
+[change the style mid-song](docs/COOKBOOK_STYLE_CHANGE.md) · [work with scores](docs/SCORE_RECIPES.md)
 
 ## Quick start
 
@@ -1155,7 +1160,7 @@ up to the first turn that only one of them has: compare `writer` and `first_fram
 open with different players differ from the first frame on. From there on everything can differ, not that section alone. (Neither has the codes of the render the score came from.) ACE plays by a plan, which it writes anew for a given score; to keep an earlier render's, put its
 `ace_plan.yaml` into `ace.plan`.
 
-**Go on from an intro you like.** `semantic_keep` beside such a cast keeps the first frames of an earlier render, and whoever has the
+**Go on from an intro you like** (step by step: [docs/COOKBOOK_KEEP_INTRO.md](docs/COOKBOOK_KEEP_INTRO.md)). `semantic_keep` beside such a cast keeps the first frames of an earlier render, and whoever has the
 section they end in sings on from there. YuE2 can't sing Hungarian, ACE can: here YuE2 has written the score, the intro is another render's,
 and ACE sings all the rest.
 
