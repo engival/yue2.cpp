@@ -27,8 +27,9 @@ as history instead of being sampled.
 
 Request errors (exact, tested messages, in `validate_request` where the file is
 not needed, otherwise when the file is read, before any GPU work):
-- `semantic_keep` without `"abc"` (the codes belong to one score; a freshly
-  written score would not match them). Also with `abc_template`.
+- `semantic_keep` without `"abc"` or `"abc_template"` (the codes belong to one score; a freshly
+  written score would not match them). A template has to give the bars the kept codes were sung to;
+  that is not checked.
 - a `guidance` entry with `frame < N` ("guidance frame F is inside the kept
   N frames"). `frame == N` is the normal case. A plain `cfg_scale` is allowed:
   its blank branch is simply born at step N.

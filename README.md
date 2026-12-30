@@ -445,7 +445,8 @@ like as history and only changes what comes after the cut:
   batch file). `frames` is how many of its leading codes to keep — required,
   there is no implicit "all of it".
 - It needs the score those codes were sung to, in `"abc"`: a freshly written
-  score would not match them. `"abc_template"` is out for the same reason.
+  score would not match them. Or an `"abc_template"` that gives the bars the kept codes were sung
+  to; the lines the template has written may only come behind them, which nothing checks.
 - Frames `0 .. N-1` are not sampled and cost one prefill instead (1000 frames in
   0.4 s on the Arc, against 7.3 s to sample them). Everything else counts them as
   steps: the repetition window, the frame cap, the end token.
@@ -1068,7 +1069,7 @@ build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash
 - An error in ACE's turn ends that song only, with `--continue-on-error`. A damaged GGUF ends the program from
   within ACE's loader.
 
-Not with `abc` (but see "Cast the sections by name"), `abc_template`, `cfg_score`, `handover`, `semantic_keep`, `cot` other than
+Not with `abc` (nor `semantic_keep`, which needs it; but see "Cast the sections by name" for all three), `abc_template`, `cfg_score`, `handover`, `cot` other than
 `full`, `--draft` or several songs side by side.
 
 ### Play the song in turns (`"semantic"` in `writers`)
@@ -1142,7 +1143,7 @@ ACE opens the score and YuE2 writes the rest; YuE2 plays the opening, ACE every 
   codes at about half of YuE2's speed; at every change what was played past it is thrown away (two to four seconds of the song), and a
   model that comes back reads the song so far. An ACE turn of two seconds of music takes 2.6 s.
 
-**The same score, another cast.** With the score given in `abc`, `writers` casts the codes alone (list or object, no
+**The same score, another cast.** With the score given in `abc`, or written by an `abc_template`, `writers` casts the codes alone (list or object, no
 `score` in it). Take the `score.abc` of a song you like and render it twice, here with the bridge the other way round:
 
 ```json
@@ -1153,6 +1154,22 @@ With the same seed, on the same card, each in a run of its own (not as two jobs 
 up to the first turn that only one of them has: compare `writer` and `first_frame` under `codes` in the two `writers.json`. Casts that
 open with different players differ from the first frame on. From there on everything can differ, not that section alone. (Neither has the codes of the render the score came from.) ACE plays by a plan, which it writes anew for a given score; to keep an earlier render's, put its
 `ace_plan.yaml` into `ace.plan`.
+
+**Go on from an intro you like.** `semantic_keep` beside such a cast keeps the first frames of an earlier render, and whoever has the
+section they end in sings on from there. YuE2 can't sing Hungarian, ACE can: here YuE2 has written the score, the intro is another render's,
+and ACE sings all the rest.
+
+```json
+{ "style": "…", "lyrics": "…", "abc": "…", "semantic_keep": { "file": "earlier/semantic.npy", "frames": 474 },
+  "writers": { "semantic": { "*": "ace" } }, "ace": { "language": "hu" } }
+```
+
+- The kept codes should be of the same opening bars as `abc` has. Whose codes they are doesn't matter. Cut a little before the first word.
+- They count as the song's first frames: `codes` in `writers.json` begins behind them, and a change of hands is never put inside them.
+- The score can be written on in the same request: instead of `abc`, `abc_template` with the opening bars of the kept intro and `%%yue2-continue` as its last
+  line. YuE2 writes the rest, then ACE sings it. `seed` is the score's, `ace.seed` the singing's: keep one, change the other. To choose among
+  scores first, make several with `yue2 ar --max-semantic 1` and give the best one's `score.abc` as `abc`.
+- Not together with `sections`.
 
 ## Flow-match the semantic tokens into a latent (`yue2-nar`)
 

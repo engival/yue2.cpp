@@ -485,8 +485,7 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}",
 	  "needs the score its codes were sung to", "kept codes with no score to sing them to" },
 	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-gen bars=4\\n\", "
-	  "\"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}",
-	  "with \"abc_template\" is not supported", "kept codes and a written score" },
+	  "\"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}", nullptr, "kept codes and a template" },
 	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, "
 	  "\"guidance\": [{\"frame\": 99, \"against\": {\"blank\": [[0, 2]]}}]",
 	  "guidance frame 99 is inside the kept 100 frames", "an entry under the cut" },
@@ -790,8 +789,6 @@ const RequestCase REQUEST_CASES[] =
 	{ KEEP_ABC ", \"writers\": {\"semantic\": {\"verse\": \"ace\"}}", nullptr, "a cast at a given score" },
 	{ KEEP_ABC ", \"writers\": [{\"section\": \"verse\", \"semantic\": \"ace\"}]", nullptr, "a list at a given score" },
 	{ KEEP_ABC ", \"writers\": {\"score\": {}, \"semantic\": {\"verse\": \"ace\"}}", "is not supported with \"abc\" and a \"score\"", "a cast that writes a given score" },
-	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, \"writers\": {\"semantic\": {\"verse\": \"yue2\"}}",
-	  "is not supported with \"semantic_keep\"", "a cast behind kept codes" },
 	{ "\"writers\": {}",                     "\"writers\": needs a \"score\" or a \"semantic\"", "an empty cast" },
 	{ "\"writers\": {\"verse\": \"ace\"}",   "\"writers\": unknown key \"verse\" (score, semantic)", "a cast without a phase" },
 	{ "\"writers\": {\"score\": \"ace\"}",   "\"score\" must be an object", "a phase for one writer" },
@@ -834,6 +831,12 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"writers\": [{\"section\": \"verse\", \"nth\": 2, \"score\": \"ace\"}, "
 	  "{\"section\": \"verse\", \"score\": \"yue2\"}]", "entry 2: % verse 1 cannot come after", "out of order" },
 	{ KEEP_ABC ", \"writers\": [{\"score\": \"ace\"}]", "\"writers\" is not supported with \"abc\"", "a given score" },
+	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, \"writers\": {\"semantic\": {\"*\": \"ace\"}}",
+	  nullptr, "ACE behind kept codes" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-continue\\n\", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, "
+	  "\"writers\": {\"semantic\": {\"*\": \"ace\"}}", nullptr, "ACE behind kept codes, at a score that is written on" },
+	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, \"sections\": [{\"section\": \"verse\", \"style\": \"brass band\"}], "
+	  "\"writers\": {\"semantic\": {\"*\": \"ace\"}}", "\"writers\" is not supported with \"semantic_keep\" and \"sections\"", "kept codes and sections" },
 	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-gen bars=4\\n\", \"writers\": [{\"score\": \"ace\"}]",
 	  "\"writers\" is not supported with \"abc_template\"", "a template" },
 	{ "\"cfg_score\": 2, \"negative_lyrics\": true, \"writers\": [{\"score\": \"ace\"}]",
@@ -1412,6 +1415,37 @@ void run_cast()
 		turns[2].first = 320;
 		code_turns_drift(turns, t.entries, 2);
 		check(turns[3].first == 321 && turns[3].look == 450, "code_turns_drift: in order", strf("%d", turns[3].first), "321");
+	}
+
+	// Kept codes: the turn they end in goes on from there, a section still to be measured has not begun.
+	{
+		const struct { const char * name; int frames, heard; const char * turns; } cases[] = {
+			{ "in the first section",               60, -1, "yue2 60 -1;ace 65 125;yue2 265 325;ace 465 525;yue2 715 775;" },
+			{ "verse 1 is heard in them",          150, 80, "ace 150 -1;yue2 265 325;ace 465 525;yue2 715 775;" },
+			{ "by the clock it has begun, unheard", 150, -1, "yue2 150 -1;ace 65 200;yue2 265 325;ace 465 525;yue2 715 775;" },
+		};
+		for (const auto & c : cases)
+		{
+			WriterTurns t = writers_start({}, cast_of("{\"semantic\": {\"verse\": \"ace\", \"interlude\": \"ace\"}}"));
+			writers_read(t, song);
+			std::vector<CodeTurn> turns = code_turns(t.entries, t.cast);
+			for (size_t i = 1; i < turns.size(); i++)
+			{
+				turns[i].look = turns[i].clock + CODES_LOOK;
+			}
+			if (c.heard >= 0)
+			{
+				turns[1].first = turns[1].heard = c.heard;
+				turns[1].look  = -1;
+			}
+			code_turns_keep(turns, t.entries, c.frames);
+			std::string got;
+			for (const CodeTurn & k : turns)
+			{
+				got += strf("%s %d %d;", k.ace ? "ace" : "yue2", k.first, k.look);
+			}
+			check(got == c.turns, strf("code_turns_keep(%s)", c.name).c_str(), got, c.turns);
+		}
 	}
 }
 

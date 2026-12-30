@@ -348,6 +348,13 @@ section's, which is what `notes_frame` looks for in the cursor's trace. The cloc
 - YuE2's end token is drawn again, not barred (above), and so is ACE's.
 - A cast's `*` without a section, and a phase without keys, are no warning.
 
+## Kept codes, then ACE
+
+`semantic_keep` beside a cast of the codes, with the score given or written by a template in the same request.
+Against `am-synth` with the same codes as `source_tokens`, same score, plan and seed, RX 7900 XTX: `am-synth` counts its random draws
+from the first new code, yue2 from the song's first frame (so ACE goes on in a kept song as it did there: `keep_ace` in
+`tests/ace_turns.py`). With that evened out for the test, 4694 new codes in a row were the same, of 5013; from there on the rounding differs.
+
 ## Other checks
 
 | | |

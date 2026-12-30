@@ -60,7 +60,7 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   ready plan. `rewrite_caption` (default true): false makes the plan carry the
   caption as written. `score_sampling`: temperature, top_k, top_p. `language`: of the
   vocals, a code like `en`, forced in the plan; without it ACE's plan chooses.
-- Unknown keys, and `writers` beside `abc` (but see "A given score"), `abc_template`, `cfg_score`, `cot` other than
+- Unknown keys, and a `score` in `writers` beside `abc` or `abc_template` (but see "A given score"), `cfg_score`, `cot` other than
   `full`, `handover` (its legs share one take's score), `--draft`: request errors, before
   anything loads, until a milestone lifts them.
 
@@ -189,7 +189,9 @@ the intro, YuE2 sings the song.
 - **No room.** ACE without room for the score or for more codes leaves the rest to YuE2, with a warning.
   An error only when the whole song is ACE's and there is room for none of it.
 - Codes ACE drew and lost to a cut are in its state: a later turn of its reads the song anew.
-- Refused, before anything loads: `semantic_keep` (beside any `writers`), `cfg_scale` other than 1, `guidance`,
+- `semantic_keep` beside a cast of the codes: the kept frames are nobody's turn, the writer of the section they end in (measured by the score cursor, which
+  reads them first) goes on from there. Not with `sections`.
+- Refused, before anything loads: `cfg_scale` other than 1, `guidance`,
   and `--draft` beside an ACE semantic turn, until one of them is wanted.
 - `sections` go on applying to YuE2's frames.
 - ACE's model stays loaded from the score to its last semantic turn when it has both, and is

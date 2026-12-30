@@ -12,12 +12,13 @@
 #	- a cast by section name is the list of entries that says the same;
 #	- one given score, two casts: the codes are the same up to the first turn that only one
 #	  writers.json has (writer and first frame), from the first frame on if they open with different writers, and every section is played by whom the cast names, in order;
+#	- "semantic_keep" and a cast: ACE behind codes it was given plays what it played there, and the section they end in goes on;
 #	- a look for a section that has not begun yet leaves no trace in YuE2's codes;
 #	- a section of the lyrics that the score has no label for is found by its words;
 #	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
 #	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Twenty-two runs, about six minutes on a desktop card. Exit 0 = every case held.
+# Twenty-six runs, about seven minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -212,6 +213,33 @@ def main():
 	out = run("cast_c", {"semantic": {"*": "ace" if took[0]["codes"][0]["writer"] == "yue2" else "yue2"}}, frames=300, more=given)
 	first = split(took[0], json.loads(read(out, "writers.json")))
 	check(first == 0 and codes(out)[:25] != one[:25], "cast_a, cast_c: they open with different writers, first difference %d" % first)
+
+	# Kept codes. ACE behind the codes it was given in cast_a's place plays what it played there; and a cast goes on
+	# in the section the kept codes end in.
+	aces = [c for c in took[0]["codes"] if c["writer"] == "ace" and c["first_frame"] > 0]
+	if aces:
+		at, end = aces[0]["first_frame"], aces[0]["last_frame"] + 1
+		keep = lambda frames: dict(given, semantic_keep={"file": os.path.abspath(os.path.join(pair[0], "semantic.npy")), "frames": frames})
+		out = run("keep_ace", {"semantic": {"*": "ace"}}, frames=end, more=keep(at))
+		turns = [[c["writer"], c["first_frame"]] for c in json.loads(read(out, "writers.json"))["codes"]]
+		check(turns == [["ace", at]] and codes(out)[:end] == one[:end], "keep_ace: %d kept codes, then ACE's as in cast_a up to %d" % (at, end))
+		# In one request: a template's opening bars, YuE2 writes the score on, ACE sings behind the kept codes; as with that score given.
+		lines = score(yue2)
+		opening = "\n".join(lines[:[i for i, line in enumerate(lines) if line.startswith("% ")][1]] + ["%%yue2-continue", ""])
+		more = {"abc_template": opening, "semantic_keep": keep(at)["semantic_keep"]}
+		out = run("keep_template", {"semantic": {"*": "ace"}}, frames=at + 200, more=more)
+		again = run("keep_given", {"semantic": {"*": "ace"}}, frames=at + 200, more=dict(more, abc=read(out, "score.abc").decode(), abc_template=None))
+		check(read(out, "score.abc").decode().startswith(opening[:opening.index("%%yue2")]) and codes(out)[:at] == one[:at] and
+			len(codes(out)) == at + 200 and codes(out) == codes(again), "keep_template: score, %d kept codes and ACE's in one request" % at)
+		inside = (at + end) // 2
+		out = run("keep_cast", {"semantic": casts[0]}, frames=4000, more=keep(inside))
+		turns = json.loads(read(out, "writers.json"))["codes"]
+		was = [c["writer"] for c in took[0]["codes"]]
+		check(codes(out)[:end - 25] == one[:end - 25], "keep_cast: %d kept codes, then as in cast_a" % inside)
+		check([c["writer"] for c in turns] == was[was.index("ace"):] and turns[0]["first_frame"] == inside,
+			"keep_cast: %s" % ", ".join("%s %d-%d" % (c["writer"], c["first_frame"], c["last_frame"]) for c in turns))
+	else:
+		check(False, "keep_ace: cast_a has no turn of ACE's behind the start")
 
 	# Bars of the accompaniment alone, which the score's clock does not count: the cursor looks for the section
 	# behind them too early, finds nothing, and nobody can tell from YuE2's codes that it has looked.

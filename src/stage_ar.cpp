@@ -2057,6 +2057,35 @@ static void code_turns_drift(std::vector<CodeTurn> & turns, const std::vector<Wr
 	}
 }
 
+// The first `frames` codes are kept ones, nobody's turn. Whoever's section they end in goes on from there: that is
+// the last turn that begins no later. One that is still to be measured (`look`) has not begun.
+static void code_turns_keep(std::vector<CodeTurn> & turns, std::vector<WriterEntry> & entries, int frames)
+{
+	size_t at = 0;
+	for (size_t i = 1; i < turns.size(); i++)
+	{
+		at = turns[i].look < 0 && turns[i].first <= frames ? i : at;
+	}
+	for (size_t i = 0; i < at; i++)
+	{
+		if (turns[i].entry >= 0)
+		{
+			writer_note(entries[(size_t) turns[i].entry], "no codes of its own: its frames are kept ones");
+		}
+	}
+	const CodeTurn first = { turns[at].ace, frames };
+	turns.erase(turns.begin(), turns.begin() + (long) at);
+	turns[0] = first;
+	for (size_t i = 1; i < turns.size(); i++)
+	{
+		if (turns[i].look >= 0)
+		{
+			turns[i].look  = std::max(turns[i].look, frames + CODES_LOOK_NEAR);
+			turns[i].limit = std::max(turns[i].limit, turns[i].look);
+		}
+	}
+}
+
 // ACE has no room for codes from `frame` on, in its turn `at` or before it has begun:
 // YuE2 has the rest of the song.
 static void code_turns_yield(std::vector<CodeTurn> & turns, std::vector<WriterEntry> & entries, size_t at, int frame)
@@ -4828,11 +4857,11 @@ static std::string validate_request(const Request & r)
 	{
 		const std::pair<bool, const char *> refused[] = {
 			{ r.has_abc && r.writers_score, "\"abc\" and a \"score\": the score is given, so nobody writes one. \"semantic\" is" },
-			{ r.has_tpl,       "\"abc_template\": the template says who writes what" },
+			{ r.has_tpl && r.writers_score, "\"abc_template\" and a \"score\": the template says who writes what. \"semantic\" is" },
 			{ score_guided(r), "\"cfg_score\": the score's guidance would have to follow every turn" },
 			{ r.has_handover,  "\"handover\": every take of one sings the base take's score" },
 			{ r.cot != "full", "\"cot\" other than full: ACE writes a melody and its accompaniment" },
-			{ r.has_keep,      "\"semantic_keep\": the kept codes are nobody's turn" },
+			{ r.has_keep && r.has_sections, "\"semantic_keep\" and \"sections\" together" },
 		};
 		for (const std::pair<bool, const char *> & no : refused)
 		{
@@ -5179,15 +5208,10 @@ static std::string validate_request(const Request & r)
 	// the model loads.
 	if (r.has_keep)
 	{
-		if (r.has_tpl)
+		if (!r.has_abc && !r.has_tpl)
 		{
-			return "\"semantic_keep\" with \"abc_template\" is not supported: the kept codes "
-			       "were sung to one exact score, and a template writes some of its lines";
-		}
-		if (!r.has_abc)
-		{
-			return "\"semantic_keep\" needs the score its codes were sung to, in \"abc\" — a "
-			       "freshly written score would not match them";
+			return "\"semantic_keep\" needs the score its codes were sung to, in \"abc\", or its "
+			       "opening in \"abc_template\" — a freshly written score would not match them";
 		}
 		for (size_t i = 0; i < r.guidance.size(); i++)
 		{
@@ -5913,6 +5937,8 @@ struct Runner
 
 	// SPEC_KEEP §3: the semantic phase entered on an earlier render's codes.
 	void        keep_enter(Seq & q);
+	void        keep_turns(Seq & q);
+	void        given_score_enter(Seq & q);
 
 	// SPEC_SECTIONS §3: the score phase, watching the lines go by for the labels
 	// the request named and re-prefilling the slot at each one.
@@ -7600,9 +7626,7 @@ void Runner::template_done(Seq & q)
 	q.rng.seed(js.req.seed);
 	q.t_phase0 = now_seconds();
 
-	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
-	score_map_test(q);
-	feed(q, js.prefix_sem, js.prefix_sem.size(), "semantic");
+	given_score_enter(q);
 }
 
 void Runner::enter(Seq & q, int job)
@@ -7651,10 +7675,10 @@ void Runner::enter(Seq & q, int job)
 
 	if (js.do_abc)
 	{
-		// Unreachable: "semantic_keep" needs the score in "abc" (§2), and that
-		// is exactly what clears do_abc. The backstop is here because the keep
+		// Unreachable: "semantic_keep" needs an "abc", which clears do_abc, or a template
+		// (§2). The backstop is here because the keep
 		// would otherwise be dropped in silence while plan.json still claimed it.
-		if (!js.keep_codes.empty())
+		if (!js.keep_codes.empty() && !js.is_template)
 		{
 			die("%skept codes belong to a score this job is about to write itself",
 			    js.tag.c_str());
@@ -7692,14 +7716,19 @@ void Runner::enter(Seq & q, int job)
 		status_clear();
 		printf("%sabc:      %zu externally provided tokens\n", js.tag.c_str(), js.abc_ids.size());
 	}
+	given_score_enter(q);
+}
+
+// The semantic phase of a song whose score is there whole, given or by a template: the slot is empty.
+void Runner::given_score_enter(Seq & q)
+{
+	JobState & js = (*states)[q.job];
 	js.st_sem.prefix_tokens = (int) js.prefix_sem.size();
 	score_map_test(q);
-	if (!js.keep_codes.empty())
+	if (js.keep_codes.empty())
 	{
-		keep_enter(q);
-		return;
+		guidance_enter(q);
 	}
-	guidance_enter(q);
 	if (js.req.has_writers)
 	{
 		// Read as if YuE2 had written it, then nobody has.
@@ -7707,6 +7736,10 @@ void Runner::enter(Seq & q, int job)
 		writers_read(js.writers, js.abc_text + "\n");
 		js.writers.turns.clear();
 		codes_cast(q);
+		if (!js.keep_codes.empty())
+		{
+			keep_turns(q);
+		}
 		ace_done(js);
 		if (!js.codes.empty() && js.codes[0].ace)
 		{
@@ -7714,7 +7747,75 @@ void Runner::enter(Seq & q, int job)
 			return;
 		}
 	}
+	if (!js.keep_codes.empty())
+	{
+		keep_enter(q);
+		return;
+	}
 	feed(q, js.prefix_sem, js.prefix_sem.size(), "semantic");
+}
+
+// Whose turn it is behind the kept codes. Players run ahead of the score's clock, so the score cursor reads
+// the kept codes for the sections that have begun in them. When ACE goes on, they are in `history` afterwards as if
+// they had been drawn, and the slot is empty: YuE2 reads the song when its turn comes.
+void Runner::keep_turns(Seq & q)
+{
+	JobState & js     = (*states)[q.job];
+	const int  frames = (int) js.keep_codes.size();
+	if (js.codes.empty())
+	{
+		return;
+	}
+	q.history.clear();
+	for (const int32_t code : js.keep_codes)
+	{
+		q.history.push_back((llama_token) code + CODEC_OFFSET);
+	}
+	if (std::any_of(js.codes.begin(), js.codes.end(), [](const CodeTurn & t) { return t.look >= 0; }))
+	{
+		std::vector<float> rows;
+		const std::string  why = cursor_replay(q, rows);
+		llama_memory_seq_rm(mem, q.slot, -1, -1);
+		q.pos = 0;
+		if (!why.empty())
+		{
+			status_clear();
+			fprintf(stderr, "%swarning: \"writers\": whose section the kept codes end in is by the score's clock: %s\n", js.tag.c_str(), why.c_str());
+		}
+		for (size_t i = 1, from = 0; i < js.codes.size(); i++)
+		{
+			CodeTurn & turn = js.codes[i];
+			if (turn.look < 0)
+			{
+				continue;
+			}
+			const WriterEntry & e     = js.writers.entries[(size_t) turn.entry];
+			const int           found = why.empty() ? entry_frame(rows, cursor->score(), cursor->notes(), e, (int) from) : -1;
+			if (found >= 0)
+			{
+				turn.by    = "cursor";
+				turn.heard = found;
+				turn.first = std::max(found - e.lead, js.codes[i - 1].first + 1);
+				turn.look  = -1;
+				from       = (size_t) found;
+				if (js.writers.cast.on)
+				{
+					code_turns_drift(js.codes, js.writers.entries, i);
+				}
+			} else if (!why.empty() && turn.first <= frames) {
+				turn.look = -1;
+			}
+		}
+	}
+	code_turns_keep(js.codes, js.writers.entries, frames);
+	if (!js.codes[0].ace)
+	{
+		q.history.clear();      // keep_enter's to fill
+		return;
+	}
+	q.step = frames;
+	status_clear();
+	printf("%skeep: %d frames from %s, ACE Music plays on from there\n", js.tag.c_str(), frames, js.keep_name.c_str());
 }
 
 // SPEC_KEEP §3: steps 0 .. N-1 are not sampled. The slot is prefilled with the
@@ -8299,7 +8400,7 @@ std::string Runner::ace_play_turn(Seq & q, const std::vector<llama_token> & unfe
 	}
 	status_clear();
 	printf("%ssemantic: ACE Music played from %s: %d frames up to %d, %.1f s%s\n", js.tag.c_str(),
-	       turn.section.empty() ? "the start" : turn.name().c_str(),
+	       turn.section.empty() ? (begun > 0 ? "the kept codes on" : "the start") : turn.name().c_str(),
 	       q.step - (int) begun, q.step, now_seconds() - t0, ended ? ", and ended the song" : "");
 	if (over)
 	{
