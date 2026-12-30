@@ -1,7 +1,7 @@
 # yue2.cpp — orientation for Claude
 
 YuE2-3B song generation (lyrics + style → FLAC) on ggml/Vulkan, no Python at
-runtime. One binary: `build/yue2 song|ar|nar|vae|noise|ace-score`. README.md is the user
+runtime. One binary: `build/yue2 song|ar|trace|nar|vae|noise|ace-score`. README.md is the user
 manual; this file is where things are and the rules that were learned the hard way.
 
 ## Map

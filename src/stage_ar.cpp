@@ -5536,8 +5536,9 @@ static std::string ftype_name(llama_ftype t)
 }
 
 // `vocab_only` loads the tokenizer and no weights, on no device (--prefix-only).
+// `log` gets the two lines on what was loaded.
 static llama_model * load_model(const std::string & path, const std::string & device, int gpu,
-	std::string & backend_name, ggml_backend_dev_t * devices, bool vocab_only = false)
+	std::string & backend_name, ggml_backend_dev_t * devices, bool vocab_only = false, FILE * log = stdout)
 {
 	llama_model_params mparams = llama_model_default_params();
 	backend_name = "CPU";
@@ -5568,8 +5569,8 @@ static llama_model * load_model(const std::string & path, const std::string & de
 	{
 		die("cannot load %s", path.c_str());
 	}
-	printf("backend: %s\n", backend_name.c_str());
-	printf("model:   %s (%.2f s)\n", path.c_str(), now_seconds() - t_load);
+	fprintf(log, "backend: %s\n", backend_name.c_str());
+	fprintf(log, "model:   %s (%.2f s)\n", path.c_str(), now_seconds() - t_load);
 	return model;
 }
 
@@ -5819,7 +5820,8 @@ static std::string cursor_write(const std::string & dir, const std::vector<float
 // score_map.json, or another `file`: the word of every sung note, and where in the score each section of the
 // lyrics begins (score_map.hpp). Notes, words and lines are numbered as in cursor_map.json.
 // Returns an error, empty when written or when there is nothing to map.
-static std::string score_map_write(const std::string & file, const std::string & tag, const LyricWords & w, const ScoreMap & map)
+static std::string score_map_write(const std::string & file, const std::string & tag, const LyricWords & w, const ScoreMap & map,
+	FILE * log = stdout)
 {
 	if (map.sung.note.empty())
 	{
@@ -5860,7 +5862,7 @@ static std::string score_map_write(const std::string & file, const std::string &
 	m["columns"]  = json::array({ "note", "word", "line", "confidence" });
 	m["notes"]    = notes;
 	m["sections"] = places;
-	printf("%sscore map: words for %zu sung notes; %d of %zu lyric sections found in the score%s\n", tag.c_str(),
+	fprintf(log, "%sscore map: words for %zu sung notes; %d of %zu lyric sections found in the score%s\n", tag.c_str(),
 	       map.sung.note.size(), placed, map.sections.size(), unsure == 0 ? "" : strf(", %d of them doubtful", unsure).c_str());
 	return write_file(file, dump_py(m));
 }
@@ -11386,6 +11388,373 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 	llama_model_free(model);
 	llama_backend_free();
 	return rc;
+}
+
+// ------------------------------------------------------------- yue2 trace ---
+
+TraceParams parse_trace_args(const char * argv0, int argc, char ** argv)
+{
+	const auto usage = [&]()
+	{
+		fprintf(stderr,
+		        "usage: %s -m AR.gguf --artifacts DIR [--artifacts DIR ...]\n"
+		        "        [--gpu N] [--cpu] [--threads N]\n"
+		        "\n"
+		        "  Writes cursor_trace.npy, cursor_map.json and score_map.json (which word and note is\n"
+		        "  sung when) for finished songs, from the prefix.npy, semantic.npy, score.abc and\n"
+		        "  request.json in each DIR. Nothing is generated and no other file is touched; the\n"
+		        "  three files are replaced if they are there.\n"
+		        "\n"
+		        "  stdout has one JSON line per DIR, as each is done: \"status\" is \"ok\", or \"error\"\n"
+		        "  with the reason in \"error\". Exit code 1 if any DIR failed.\n", argv0);
+	};
+	TraceParams p;
+	for (int i = 1; i < argc; i++)
+	{
+		const std::string a = argv[i];
+		if (a == "-m" || a == "--model")
+		{
+			p.model = need(argc, argv, i);
+		} else if (a == "--artifacts") {
+			p.artifacts.push_back(need(argc, argv, i));
+		} else if (a == "--device") {
+			p.device = need(argc, argv, i);
+		} else if (a == "--cpu") {
+			p.device = "cpu";
+		} else if (a == "--gpu") {
+			p.gpu = atoi(need(argc, argv, i));
+		} else if (a == "--threads") {
+			p.threads = atoi(need(argc, argv, i));
+		} else if (a == "-h" || a == "--help") {
+			usage();
+			exit(0);
+		} else {
+			usage();
+			die("unknown argument %s", a.c_str());
+		}
+	}
+	if (p.model.empty() || p.artifacts.empty())
+	{
+		usage();
+		die("-m and at least one --artifacts are required");
+	}
+	return p;
+}
+
+// A finished song as its artifacts directory has it.
+struct TraceSong
+{
+	std::string              dir;
+	std::string              lyrics;      // request.json's
+	bool                     has_score = false;
+	std::string              score;       // score.abc
+	std::vector<llama_token> prefix;
+	std::vector<llama_token> codes;       // as token ids
+	size_t                   abc_start = 0;   // of `prefix`: where ABC_START and ABC_END are
+	size_t                   abc_end   = 0;
+};
+
+static std::string trace_load_ids(const std::string & path, std::vector<int32_t> & out)
+{
+	npy::ArrayI32     a;
+	const std::string err = npy::load_i32(path.c_str(), a);
+	if (!err.empty())
+	{
+		std::error_code ec;
+		return std::filesystem::exists(path, ec) ? path + ": " + err : err;
+	}
+	if (a.shape.size() != 1)
+	{
+		return path + ": not a plain list of tokens (a 1-D array)";
+	}
+	out = a.data;
+	return "";
+}
+
+// Everything that can be said without the model. Returns "" or why the song cannot be traced.
+static std::string trace_load(TraceSong & s)
+{
+	std::error_code ec;
+	if (!std::filesystem::is_directory(s.dir, ec))
+	{
+		return "there is no such directory, or it cannot be read";
+	}
+	std::string text;
+	std::string err = read_file(s.dir + "/request.json", text);
+	if (!err.empty())
+	{
+		return err;
+	}
+	const json root = json::parse(text, nullptr, false);
+	if (!root.is_object() || !root.contains("lyrics") || !root["lyrics"].is_string())
+	{
+		return "request.json is not a song request with \"lyrics\"";
+	}
+	if ((root.contains("handover") && !root["handover"].is_null()) || std::filesystem::exists(s.dir + "/handover.json", ec))
+	{
+		return "this is a handover song, joined from several takes, and was never sung in one piece under one prompt; "
+		       "trace the takes instead";
+	}
+	s.lyrics = root["lyrics"].get<std::string>();
+
+	std::vector<int32_t> ids;
+	if (!std::filesystem::exists(s.dir + "/semantic.npy", ec))
+	{
+		return "there is no semantic.npy: this song was never sung";
+	}
+	err = trace_load_ids(s.dir + "/semantic.npy", ids);
+	if (!err.empty())
+	{
+		return err;
+	}
+	if (ids.empty())
+	{
+		return "semantic.npy is empty: there is nothing to trace";
+	}
+	for (const int32_t code : ids)
+	{
+		if (code < 0 || code >= CODEC_SIZE)
+		{
+			return strf("semantic.npy holds %d, which is not a codec index in [0, %d)", (int) code, CODEC_SIZE);
+		}
+		s.codes.push_back((llama_token) code + CODEC_OFFSET);
+	}
+
+	err = trace_load_ids(s.dir + "/prefix.npy", ids);
+	if (!err.empty())
+	{
+		return err;
+	}
+	s.prefix.assign(ids.begin(), ids.end());
+	// [EOD] text [ABC_START] score [ABC_END] [MUSIC_START], text and score of ordinary tokens.
+	const auto special = [&](size_t from)
+	{
+		while (from < s.prefix.size() && s.prefix[from] >= 0 && s.prefix[from] < EOD)
+		{
+			from++;
+		}
+		return from;
+	};
+	s.abc_start = special(1);
+	s.abc_end   = special(s.abc_start + 1);
+	if (s.abc_end + 2 != s.prefix.size() || s.prefix[0] != EOD || s.prefix[s.abc_start] != ABC_START ||
+	    s.prefix[s.abc_end] != ABC_END || s.prefix.back() != MUSIC_START)
+	{
+		return "prefix.npy is not a YuE2 prompt (text, score, start of the music)";
+	}
+	if (s.prefix.size() + s.codes.size() > (size_t) CONTEXT)
+	{
+		return strf("the song is too long to read in one piece: %zu tokens of prompt and %zu frames, the model takes %d in all",
+		            s.prefix.size(), s.codes.size(), CONTEXT);
+	}
+
+	s.has_score = std::filesystem::exists(s.dir + "/score.abc", ec);
+	return s.has_score ? read_file(s.dir + "/score.abc", s.score) : "";
+}
+
+// The text of prefix tokens [a, b), byte for byte what the cursor's offsets count in.
+static std::string trace_text(const llama_vocab * vocab, const TraceSong & s, size_t a, size_t b)
+{
+	std::string out;
+	for (size_t i = a; i < b; i++)
+	{
+		out += token_text(vocab, s.prefix[i]);
+	}
+	return out;
+}
+
+// Are the lyrics and the score in the directory the ones the model had before it? The files that are
+// written point into both. Returns "" or what differs.
+static std::string trace_check(const llama_vocab * vocab, const TraceSong & s)
+{
+	const std::string score = trace_text(vocab, s, s.abc_start + 1, s.abc_end);
+	if (!s.has_score && !score.empty())
+	{
+		return "there is no score.abc, but the song was sung from a score";
+	}
+	if (s.has_score && score.empty())
+	{
+		return "there is a score.abc, but the song was sung without a score";
+	}
+	if (s.score != score)
+	{
+		const size_t n  = std::min(s.score.size(), score.size());
+		const size_t at = (size_t) (std::mismatch(score.begin(), score.begin() + (std::ptrdiff_t) n, s.score.begin()).first - score.begin());
+		return strf("score.abc is not the score the song was sung from (first difference in line %d): "
+		            "was it edited afterwards?", 1 + (int) std::count(score.begin(), score.begin() + (std::ptrdiff_t) at, '\n'));
+	}
+
+	const std::string text = trace_text(vocab, s, 1, s.abc_start);
+	const std::string key  = "\n[Lyrics]\n";
+	const size_t      k    = text.find(key);
+	if (k == std::string::npos)
+	{
+		return "prefix.npy has no [Lyrics] in it";
+	}
+	if (text.compare(k + key.size(), std::string::npos, s.lyrics + "\n") != 0)
+	{
+		return "the lyrics in request.json are not the ones the song was sung from: were they edited afterwards?";
+	}
+	return "";
+}
+
+// The three files, made in a directory of their own inside the song's and moved into place when all
+// are complete. The trace goes last: where it is, the maps are too. Returns an error, empty when written.
+static std::string trace_write(const std::string & dir, const std::vector<float> & rows, const LyricWords & w,
+	const LyricCursor & c, const ScoreMap & map)
+{
+	static const char * const names[] = { "score_map.json", "cursor_map.json", "cursor_trace.npy" };
+	std::error_code ec;
+	for (const char * name : names)
+	{
+		if (std::filesystem::is_directory(dir + "/" + name, ec))
+		{
+			return std::string(name) + " is a directory";
+		}
+	}
+	// A run that was killed may have left one behind.
+	int n = 0;
+	while (n < 100 && !std::filesystem::create_directory(strf("%s/.yue2-trace-%d", dir.c_str(), n), ec) && !ec)
+	{
+		n++;
+	}
+	if (ec || n == 100)
+	{
+		return "cannot write into " + dir + (ec ? ": " + ec.message() : "");
+	}
+	const std::string tmp = strf("%s/.yue2-trace-%d", dir.c_str(), n);
+	std::string       err = cursor_write(tmp, rows, w, c);
+	err = err.empty() ? score_map_write(tmp + "/score_map.json", "", w, map, stderr) : err;
+	for (const char * name : names)
+	{
+		if (!err.empty())
+		{
+			break;
+		}
+		if (std::filesystem::exists(tmp + "/" + name, ec))
+		{
+			std::filesystem::rename(tmp + "/" + name, dir + "/" + name, ec);
+		} else {
+			// A song without a score or words has no score map; one that is there is not this song's.
+			std::filesystem::remove(dir + "/" + name, ec);
+		}
+		err = ec ? strf("cannot replace %s/%s: %s", dir.c_str(), name, ec.message().c_str()) : "";
+	}
+	std::filesystem::remove_all(tmp, ec);
+	return err;
+}
+
+int run_trace(const TraceParams & p)
+{
+	int        failed = 0;
+	const auto report = [&](const std::string & dir, const std::string & err, const json & more)
+	{
+		json line = json::object();
+		line["artifacts"] = dir;
+		line["status"]    = err.empty() ? "ok" : "error";
+		if (!err.empty())
+		{
+			line["error"] = err;
+			fprintf(stderr, "error: %s: %s\n", dir.c_str(), err.c_str());
+			failed++;
+		}
+		line.update(more);
+		printf("%s\n", line.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
+		fflush(stdout);
+	};
+
+	std::vector<TraceSong> songs;
+	size_t                 longest = 0;
+	for (const std::string & dir : p.artifacts)
+	{
+		TraceSong s;
+		s.dir = dir;
+		const std::string err = trace_load(s);
+		if (!err.empty())
+		{
+			report(dir, err, json::object());
+			continue;
+		}
+		longest = std::max(longest, s.prefix.size() + s.codes.size());
+		songs.push_back(s);
+	}
+	if (songs.empty())
+	{
+		return 1;
+	}
+
+	llama_log_set(quiet_log, nullptr);
+	llama_backend_init();
+	ggml_backend_dev_t  devices[2] = {nullptr, nullptr};
+	std::string         backend_name;
+	llama_model *       model = load_model(p.model, p.device, p.gpu, backend_name, devices, false, stderr);
+	const llama_vocab * vocab = llama_model_get_vocab(model);
+	if (llama_vocab_n_tokens(vocab) != VOCAB_SIZE)
+	{
+		die("vocab is %d, the protocol requires exactly %d — wrong GGUF?", llama_vocab_n_tokens(vocab), VOCAB_SIZE);
+	}
+
+	LyricCursor          cursor(model, vocab, false);
+	llama_context_params cparams = llama_context_default_params();
+	cparams.n_ctx             = (uint32_t) longest;
+	cparams.n_batch           = 512;
+	cparams.n_ubatch          = cparams.n_batch;
+	cparams.no_perf           = true;
+	cparams.cb_eval           = LyricCursor::eval_cb;
+	cparams.cb_eval_user_data = &cursor;
+	if (p.threads > 0)
+	{
+		cparams.n_threads       = p.threads;
+		cparams.n_threads_batch = p.threads;
+	}
+	llama_context * ctx = llama_init_from_model(model, cparams);
+	if (ctx == nullptr)
+	{
+		die("failed to create a context of %zu tokens — out of VRAM?", longest);
+	}
+
+	std::vector<JobState> states(1);
+	Runner                r;
+	r.ctx    = ctx;
+	r.vocab  = vocab;
+	r.cursor = &cursor;
+	r.mem    = llama_get_memory(ctx);
+	r.batch  = llama_batch_init((int32_t) cparams.n_batch, 0, 1);
+	r.states = &states;
+	Seq q;
+	q.job = 0;
+	for (const TraceSong & s : songs)
+	{
+		const double       t0 = now_seconds();
+		std::vector<float> rows;
+		json               done = json::object();
+		std::string        err  = trace_check(vocab, s);
+		if (err.empty())
+		{
+			states[0].prefix_sem = s.prefix;
+			states[0].words      = lyric_words(s.lyrics);
+			q.history            = s.codes;
+			err = r.cursor_replay(q, rows);
+			err = err.empty() ? "" : "the model could not read the song: " + err;
+		}
+		if (err.empty())
+		{
+			const ScoreMap map = score_map(cursor, states[0].words);
+			err = trace_write(s.dir, rows, states[0].words, cursor, map);
+			done["frames"]       = s.codes.size();
+			done["words"]        = states[0].words.words.size();
+			done["notes"]        = cursor.notes().begin.size();
+			done["mapped_notes"] = map.sung.note.size();
+			done["seconds"]      = std::round((now_seconds() - t0) * 1000) / 1000;
+		}
+		report(s.dir, err, err.empty() ? done : json::object());
+	}
+
+	llama_batch_free(r.batch);
+	llama_free(ctx);
+	llama_model_free(model);
+	llama_backend_free();
+	return failed == 0 ? 0 : 1;
 }
 
 int run_ar(const ArParams & p, ArResult * out)

@@ -3,7 +3,7 @@
 What they are and the files they write: README.md "Lyric and score cursors". Code:
 `src/lyric_cursor.{hpp,cpp}` (capture, readout, view); `src/score_map.{hpp,cpp}` (from
 the third head to a word per note); `src/stage_ar.cpp`
-(`Runner::cursor_trace`, `Runner::cursor_show`, `cursor_write`, `score_map_write`, `g_live_cursor`).
+(`Runner::cursor_trace`, `Runner::cursor_show`, `cursor_write`, `score_map_write`, `g_live_cursor`, `run_trace`).
 
 | | trace (default) | `--live-cursor` |
 |---|---|---|
@@ -108,6 +108,30 @@ The AMD's fifth song reuses the slot of a traced one. That is the slot's history
 trace as such: `master` with `--parallel 1` gives other codes there when only the order of
 the jobs changes. Repeats of the same run agree. The live display's difference on the AMD is
 the graph split at layer 14; why that changes the rounding was not looked into.
+
+## `yue2 trace`: the files for songs that have none
+
+`run_trace` in `src/stage_ar.cpp`. It feeds `prefix.npy` and `semantic.npy` to the same `Runner::cursor_replay`, with
+the same writers after it. One context, as long as the longest song of the run, is used for all.
+
+- Before the replay the prefix is turned back into text. Its score must be `score.abc` byte for byte, its
+  lyrics those of `request.json`; the style is not compared. The other refusals: `handover`, no codes, a prefix of another shape, more than 24576 tokens in all.
+- Guided songs, kept codes, `writers`, `cot` off and songs without words get what a normal run gives them.
+- The files are made in `DIR/.yue2-trace-N` and renamed into place, `cursor_trace.npy` last. A song with nothing to
+  map loses a `score_map.json` that is there, as in a normal run.
+
+Against the files the normal run had written, Arc, Q8_0 (not bit-equal: the replay's chunks are 512 tokens here, in a
+normal run they depend on the job):
+
+| | frames | same word | same word, `lyric_mass` >= 0.5 | same note |
+|---|---|---|---|---|
+| 7 songs, 3022 to 9584 frames | 52658 | 99.39 % | 99.80 % | 99.59 % |
+| 5 songs with a `score_map.json` (one of them also above) | 26743 | 99.37 % | 99.89 % | 99.54 % |
+| `cot` off, `cfg_scale`, `guidance` style change, no words (5 x 600) | 3000 | 99.90 % | 99.70 % | 99.80 % |
+
+The worst song had 98.6 % of the words. `cursor_map.json` was byte-identical in all of them; in `score_map.json` 1 of 1277 notes had another word.
+0.6 to 3.9 s a song (2.2 s on average), 1 s to load the model; 5.9 GB on the card for songs of up to 14007 tokens, 2.4 GB of host memory.
+CPU, 4 threads, 600 frames without a score: 3.3 s.
 
 ## The score map before the first code
 
