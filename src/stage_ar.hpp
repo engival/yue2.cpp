@@ -213,6 +213,20 @@ int run_ar(const ArParams & p, ArResult * out);
 int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 	std::vector<ArResult> & results);
 
+// `yue2 trace`: the cursor files (README "Lyric and score cursors") for songs made without them.
+struct TraceParams
+{
+	std::string              model;
+	std::vector<std::string> artifacts;
+	std::string              device  = "vulkan";
+	int                      gpu     = 0;
+	int                      threads = 0;
+};
+
+TraceParams parse_trace_args(const char * argv0, int argc, char ** argv);
+// One JSON line per directory on stdout. Returns 0 when every one has got its files.
+int run_trace(const TraceParams & p);
+
 // Reads a request file for ACE's writer (SPEC_ACE.md §2): its "ace" block over
 // style, lyrics, seed, score_key and score_tempo. "" or the error; options the
 // request has and ACE does not use are named on stderr.

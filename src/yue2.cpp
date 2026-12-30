@@ -26,6 +26,7 @@ static void usage()
 	        "       yue2 batch --jobs jobs.json [--parallel N] [--summary FILE] ...\n"
 	        "       yue2 render [--gpu N] ...   (jobs from `batch --ar-only`, one JSON line each on stdin)\n"
 	        "       yue2 ar    -m AR.gguf --request R.json --artifacts DIR ...\n"
+	        "       yue2 trace -m AR.gguf --artifacts DIR [--artifacts DIR ...] ...   (cursor files for songs that have none)\n"
 	        "       yue2 nar   --ar AR.gguf -m NAR.gguf --artifacts DIR -o latent.npy ...\n"
 	        "       yue2 vae   -m VAE.gguf -i latent.npy -o out.flac|out.opus ...\n"
 	        "       yue2 ace-score --request R.json --artifacts DIR ...   (ACE Music, https://acemusic.ai, writes the score)\n"
@@ -133,6 +134,10 @@ int main(int argc, char ** argv)
 		ArParams p = parse_ar_args("yue2 ar", sub, rest);
 		p.ace_model = ace_model_path(p.ace_model);
 		return run_ar(p, nullptr);
+	}
+	if (cmd == "trace")
+	{
+		return run_trace(parse_trace_args("yue2 trace", sub, rest));
 	}
 	if (cmd == "ace-score")
 	{

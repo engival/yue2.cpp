@@ -908,6 +908,23 @@ It reads the song under the request's own `style`: where `guidance` or `sections
 wrote a part under other tags, the attention masses there are close, not exact. A `handover` song, which is joined from several takes, gets none;
 the takes it renders do, in their own directories.
 
+Songs made without these files (by an older version, or with `--no-cursor-trace`) can get them later
+from their artifacts directory. Nothing is generated:
+
+```bash
+build/yue2 trace -m yue2-ar-q8_0.gguf --artifacts out/a --artifacts out/b
+```
+
+It needs `prefix.npy`, `semantic.npy`, `request.json` and, unless `cot` was `off`, `score.abc`, and
+writes the three files beside them (again, if they are there); no other file is touched. The lyrics and the
+score must still be the ones the song was sung from: if one was edited afterwards the
+directory is refused, because the indices and byte offsets would point at the wrong places. A
+`handover` song is refused too, and one that has no codes. Each directory gives one JSON line on stdout when it is done,
+`{"artifacts": "out/a", "status": "ok", "frames": …, "words": …, "notes": …, "mapped_notes": …, "seconds": …}`, or
+`{"artifacts": "out/b", "status": "error", "error": "why"}`; a failed one does not stop the
+others, and the exit code is then 1. Everything else goes to stderr. When the model itself cannot be loaded there are no
+lines for the directories that were waiting for it, only the message on stderr.
+
 `--live-cursor` (`song`, `batch`, `ar`; not with `--draft`) shows the word while the
 song is being written: one status line on a terminal's stderr with the lyric line,
 the word highlighted and the song time. Between lines it is dimmed, with the word
