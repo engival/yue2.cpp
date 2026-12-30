@@ -2,12 +2,16 @@
 // on its own (SPEC_ACE.md, milestone 1). src/STATUS_ACE.md.
 #pragma once
 
+#include "common/lora.hpp"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct AceScoreParams
 {
 	std::string model;               // -m; "" = ACE_MODEL_FILE beside the binary
+	std::vector<lora::Spec> lora;    // --ace-lora
 	std::string request_path;
 	std::string artifacts;
 	std::string device   = "vulkan";

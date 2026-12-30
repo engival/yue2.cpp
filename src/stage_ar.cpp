@@ -5908,6 +5908,7 @@ struct Runner
 	// parallel 1, so it is the one sequence's.
 	AceWriter * ace = nullptr;
 	std::string ace_model;
+	std::vector<lora::Spec> ace_lora;
 	std::string ace_device;
 	int         ace_gpu = 0;
 
@@ -8075,7 +8076,7 @@ std::string Runner::ace_begin(JobState & js, const std::string & opening)
 	}
 	const double t0 = now_seconds();
 	std::string  err;
-	ace = ace_open(ace_model, ace_device, ace_gpu, true, err);
+	ace = ace_open(ace_model, ace_lora, ace_device, ace_gpu, true, err);
 	if (ace == nullptr)
 	{
 		return err;
@@ -8559,6 +8560,10 @@ void Runner::ace_free(JobState & js)
 	const AceStats st = ace_stats(*ace);
 	js.ace_plan = ace_plan_read(*ace);
 	js.ace_stats["model"]         = std::filesystem::path(ace_model).filename().string();
+	if (!ace_lora.empty())
+	{
+		js.ace_stats["lora"] = lora_record(ace_lora);
+	}
 	js.ace_stats["plan_tokens"]   = st.plan_tokens;
 	js.ace_stats["plan_seconds"]  = st.plan_seconds;
 	js.ace_stats["score_seconds"] = st.score_seconds;
@@ -10149,6 +10154,7 @@ static int ar_decode_jobs(const ArBatchParams & p, const std::vector<ArJob> & jo
 	r.stop_runaway = p.stop_runaway;
 	r.continue_on_error = p.continue_on_error;
 	r.ace_model  = p.ace_model;
+	r.ace_lora   = p.ace_lora;
 	r.ace_device = p.device;
 	r.ace_gpu    = p.gpu;
 	r.jobs      = &jobs;
@@ -10853,6 +10859,7 @@ static void usage(const char * argv0)
 	        "        [--verify-sampler] [--guidance-trace] [--stop-runaway]\n"
 	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
 	        "        [--ace ACE.gguf]   ACE Music's language model, for a request with \"writers\"\n"
+	        "        [--ace-lora LORA.safetensors[:S]]\n"
 	        "        [--prefix-only]   the request carries its \"abc\": write prefix.npy, decode nothing\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
 	        "         [--draft-window N] [--draft-trace]]\n", argv0, argv0);
@@ -10991,6 +10998,8 @@ ArParams parse_ar_args(const char * argv0, int argc, char ** argv)
 			p.artifacts = need(argc, argv, i);
 		} else if (a == "--ace") {
 			p.ace_model = need(argc, argv, i);
+		} else if (a == "--ace-lora") {
+			p.ace_lora.push_back(lora::parse_arg(need(argc, argv, i), "--ace-lora"));
 		} else if (a == "--dump-logits") {
 			p.dump_logits = need(argc, argv, i);
 		} else if (a == "--device") {
@@ -11237,6 +11246,7 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 			ace_err = ace_err.empty() ? ace_check(job) : ace_err;
 			ace_err = ace_err.empty() && p.ace_model.empty() ? "\"writers\" with ACE needs its model: --ace FILE" : ace_err;
 			ace_err = ace_err.empty() ? ace_model_error(p.ace_model) : ace_err;
+			lora::Merge(lora::ACE_LAYOUT).load(p.ace_lora);      // an unusable adapter ends the run here
 			// Beside YuE2's weights at least; ace_open looks again when the score gets there.
 			std::error_code ec;
 			const uint64_t  own = std::filesystem::file_size(p.model, ec);
@@ -11403,6 +11413,7 @@ int run_ar(const ArParams & p, ArResult * out)
 	ArBatchParams bp;
 	bp.model             = p.model;
 	bp.ace_model         = p.ace_model;
+	bp.ace_lora          = p.ace_lora;
 	bp.device            = p.device;
 	bp.gpu               = p.gpu;
 	bp.threads           = p.threads;

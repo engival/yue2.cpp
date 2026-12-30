@@ -1,6 +1,6 @@
-// `--nar-lora FILE[:S]` — a LoRA folded into the NAR weights at load time.
-// SPEC_LORA.md; the plain (unfused) safetensors layout only. The merge runs on
-// one core between reading a GGUF tensor and uploading it, so there is no graph
+// `--nar-lora FILE[:S]` and `--ace-lora FILE[:S]` — a LoRA folded into the NAR's or
+// ACE's weights at load time. SPEC_LORA.md; the plain (unfused) safetensors layouts
+// only. The merge runs on one core before the weights are used, so there is no graph
 // change and no per-step cost.
 #pragma once
 
@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -22,7 +24,7 @@
 namespace lora
 {
 
-// One --nar-lora argument, after FILE[:STRENGTH] has been split.
+// One --nar-lora or --ace-lora argument, after FILE[:STRENGTH] has been split.
 struct Spec
 {
 	std::string file;
@@ -31,7 +33,7 @@ struct Spec
 
 // SPEC_LORA §2: split on the last ':' and only when what follows parses fully as
 // a float, so a path that happens to contain a colon still works.
-inline Spec parse_arg(const std::string & text)
+inline Spec parse_arg(const std::string & text, const char * flag = "--nar-lora")
 {
 	Spec s;
 	s.file = text;
@@ -49,11 +51,11 @@ inline Spec parse_arg(const std::string & text)
 	}
 	if (!std::isfinite(s.strength))
 	{
-		die("--nar-lora strength must be finite (got \"%s\")", text.c_str());
+		die("%s strength must be finite (got \"%s\")", flag, text.c_str());
 	}
 	if (s.file.empty())
 	{
-		die("--nar-lora needs a file name (got \"%s\")", text.c_str());
+		die("%s needs a file name (got \"%s\")", flag, text.c_str());
 	}
 	return s;
 }
@@ -135,6 +137,36 @@ inline bool map_key(const std::string & key, std::string & gguf, char & part)
 	return false;
 }
 
+// `{i}/{module}/{proj}/{A|B}`, the layout of HoppouAI's adapters for ACE Music's
+// language model. The GGUF has the names of the checkpoint.
+inline bool map_ace_key(const std::string & key, std::string & gguf, char & part)
+{
+	const size_t slash = key.find('/');
+	const size_t last  = key.rfind('/');
+	if (slash == 0 || slash == std::string::npos || last <= slash + 1 || last + 2 != key.size() ||
+	    key.find_first_not_of("0123456789") != slash || (key[last + 1] != 'A' && key[last + 1] != 'B'))
+	{
+		return false;
+	}
+	part = key[last + 1];
+	std::string proj = key.substr(slash + 1, last - slash - 1);
+	std::replace(proj.begin(), proj.end(), '/', '.');
+	gguf = "model.language_model.layers." + key.substr(0, slash) + "." + proj + ".weight";
+	return true;
+}
+
+// Whose weights an adapter is for.
+struct Layout
+{
+	const char * flag;
+	const char * model;
+	bool (*map)(const std::string & key, std::string & gguf, char & part);
+	bool         alpha;   // `alpha` in the file's metadata, over the rank, scales it (SPEC_LORA §7)
+	bool         bf16;    // the model's own type is BF16
+};
+static const Layout NAR_LAYOUT = { "--nar-lora", "NAR", map_key, false, false };
+static const Layout ACE_LAYOUT = { "--ace-lora", "ACE", map_ace_key, true, true };
+
 // ---------------------------------------------------------------------------
 // safetensors
 // ---------------------------------------------------------------------------
@@ -151,6 +183,7 @@ struct File
 {
 	std::string  path;
 	float        strength   = 1.0f;
+	float        alpha      = 0.0f;      // scales by alpha / rank; 0 = the file names none
 	FILE *       fp         = nullptr;
 	uint64_t     data_start = 0;
 	int          rank_min   = 0;
@@ -176,7 +209,7 @@ struct Op
 class Merge
 {
 public:
-	Merge()                         = default;
+	explicit Merge(const Layout & l = NAR_LAYOUT) : layout(l) {}
 	Merge(const Merge &)            = delete;   // it owns open FILE handles
 	Merge & operator=(const Merge &) = delete;
 
@@ -222,14 +255,14 @@ public:
 			auto it = tensors.find(kv.first);
 			if (it == tensors.end())
 			{
-				die("--nar-lora: '%s' names GGUF tensor '%s', which this model does not have",
+				fail("'%s' names GGUF tensor '%s', which this model does not have",
 				    files[kv.second[0].adapter].path.c_str(), kv.first.c_str());
 			}
 			const ggml_tensor * t = it->second;
-			if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)
+			if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32 && !(layout.bf16 && t->type == GGML_TYPE_BF16))
 			{
-				die("--nar-lora: GGUF tensor '%s' is %s; only F16 and F32 targets can be merged",
-				    kv.first.c_str(), ggml_type_name(t->type));
+				fail("GGUF tensor '%s' is %s; only %sF16 and F32 targets can be merged",
+				    kv.first.c_str(), ggml_type_name(t->type), layout.bf16 ? "BF16, " : "");
 			}
 			for (const Op & op : kv.second)
 			{
@@ -268,13 +301,14 @@ public:
 			} else {
 				read_f32(f, *op.a, buf_a);
 				read_f32(f, *op.b, buf_b);
-				const int64_t r = op.a->shape[0];
+				const int64_t r     = op.a->shape[0];
+				const float   scale = f.alpha > 0 ? f.strength * (f.alpha / (float) r) : f.strength;
 				for (int64_t o = 0; o < out; o++)
 				{
 					float * row = w + (size_t) o * (size_t) in;
 					for (int64_t k = 0; k < r; k++)
 					{
-						const float  s = f.strength * buf_b[(size_t) (o * r + k)];
+						const float  s = scale * buf_b[(size_t) (o * r + k)];
 						const float * av = buf_a.data() + (size_t) k * (size_t) in;
 						for (int64_t i = 0; i < in; i++)
 						{
@@ -306,10 +340,21 @@ public:
 	}
 
 private:
+	Layout                                layout;
 	std::vector<File>                     files;
 	std::map<std::string, std::vector<Op>> plan;
 	std::vector<float>                    buf_a;
 	std::vector<float>                    buf_b;
+
+	[[noreturn]] void fail(const char * format, ...) const
+	{
+		char    text[2048];
+		va_list ap;
+		va_start(ap, format);
+		vsnprintf(text, sizeof(text), format, ap);
+		va_end(ap);
+		die("%s: %s", layout.flag, text);
+	}
 
 	static size_t dtype_size(const std::string & dtype)
 	{
@@ -324,19 +369,19 @@ private:
 		return 0;
 	}
 
-	static void read_header(File & f, const Spec & spec)
+	void read_header(File & f, const Spec & spec)
 	{
 		f.path     = spec.file;
 		f.strength = spec.strength;
 		f.fp       = fopen(f.path.c_str(), "rb");
 		if (f.fp == nullptr)
 		{
-			die("--nar-lora: cannot open '%s'", f.path.c_str());
+			fail("cannot open '%s'", f.path.c_str());
 		}
 		const int64_t size64 = file_size64(f.fp);
 		if (size64 < 0)
 		{
-			die("--nar-lora: cannot seek in '%s'", f.path.c_str());
+			fail("cannot seek in '%s'", f.path.c_str());
 		}
 		const uint64_t size = (uint64_t) size64;
 		rewind(f.fp);
@@ -344,36 +389,40 @@ private:
 		uint64_t header_len = 0;
 		if (size < 8 || fread(&header_len, 1, 8, f.fp) != 8)
 		{
-			die("--nar-lora: '%s' is not a safetensors file (too short for the header length)",
+			fail("'%s' is not a safetensors file (too short for the header length)",
 			    f.path.c_str());
 		}
 		if (header_len == 0 || header_len > size - 8)
 		{
-			die("--nar-lora: '%s' is not a safetensors file (header length %llu does not fit in %llu bytes)",
+			fail("'%s' is not a safetensors file (header length %llu does not fit in %llu bytes)",
 			    f.path.c_str(), (unsigned long long) header_len, (unsigned long long) size);
 		}
 		std::string text((size_t) header_len, '\0');
 		if (fread(&text[0], 1, (size_t) header_len, f.fp) != (size_t) header_len)
 		{
-			die("--nar-lora: '%s' is truncated inside its header", f.path.c_str());
+			fail("'%s' is truncated inside its header", f.path.c_str());
 		}
 		f.data_start = 8 + header_len;
 
 		const nlohmann::json header = nlohmann::json::parse(text, nullptr, false);
 		if (header.is_discarded() || !header.is_object())
 		{
-			die("--nar-lora: the safetensors header of '%s' is not a JSON object", f.path.c_str());
+			fail("the safetensors header of '%s' is not a JSON object", f.path.c_str());
 		}
 		for (auto it = header.begin(); it != header.end(); ++it)
 		{
 			if (it.key() == "__metadata__")
 			{
+				if (layout.alpha)
+				{
+					f.alpha = metadata_alpha(f, it.value());
+				}
 				continue;
 			}
 			const nlohmann::json & v = it.value();
 			if (!v.is_object() || !v.contains("dtype") || !v.contains("shape") || !v.contains("data_offsets"))
 			{
-				die("--nar-lora: entry '%s' of '%s' is not a safetensors tensor record",
+				fail("entry '%s' of '%s' is not a safetensors tensor record",
 				    it.key().c_str(), f.path.c_str());
 			}
 			Entry e;
@@ -385,13 +434,13 @@ private:
 				e.begin = v["data_offsets"].at(0).get<uint64_t>();
 				e.end   = v["data_offsets"].at(1).get<uint64_t>();
 			} catch (const nlohmann::json::exception &) {
-				die("--nar-lora: entry '%s' of '%s' is not a safetensors tensor record",
+				fail("entry '%s' of '%s' is not a safetensors tensor record",
 				    it.key().c_str(), f.path.c_str());
 			}
 			const size_t width = dtype_size(e.dtype);
 			if (width == 0)
 			{
-				die("--nar-lora: '%s' in '%s' has dtype %s; only F32, F16 and BF16 are supported",
+				fail("'%s' in '%s' has dtype %s; only F32, F16 and BF16 are supported",
 				    it.key().c_str(), f.path.c_str(), e.dtype.c_str());
 			}
 			int64_t n = 1;
@@ -399,19 +448,19 @@ private:
 			{
 				if (d < 1)
 				{
-					die("--nar-lora: '%s' in '%s' has a non-positive dimension",
+					fail("'%s' in '%s' has a non-positive dimension",
 					    it.key().c_str(), f.path.c_str());
 				}
 				n *= d;
 			}
 			if (e.end < e.begin || e.end - e.begin != (uint64_t) n * width)
 			{
-				die("--nar-lora: '%s' in '%s' has data_offsets that do not match its shape",
+				fail("'%s' in '%s' has data_offsets that do not match its shape",
 				    it.key().c_str(), f.path.c_str());
 			}
 			if (f.data_start + e.end > size)
 			{
-				die("--nar-lora: '%s' is shorter than its header claims ('%s' ends at %llu of %llu bytes)",
+				fail("'%s' is shorter than its header claims ('%s' ends at %llu of %llu bytes)",
 				    f.path.c_str(), it.key().c_str(),
 				    (unsigned long long) (f.data_start + e.end), (unsigned long long) size);
 			}
@@ -419,8 +468,24 @@ private:
 		}
 		if (f.entries.empty())
 		{
-			die("--nar-lora: '%s' contains no tensors", f.path.c_str());
+			fail("'%s' contains no tensors", f.path.c_str());
 		}
+	}
+
+	// The file's "alpha", 0 when it names none. Safetensors metadata holds strings only.
+	float metadata_alpha(const File & f, const nlohmann::json & meta) const
+	{
+		if (!meta.is_object() || !meta.contains("alpha"))
+		{
+			return 0.0f;
+		}
+		const std::string text  = meta["alpha"].is_string() ? meta["alpha"].get<std::string>() : meta["alpha"].dump();
+		const float       alpha = strtof(text.c_str(), nullptr);
+		if (!std::isfinite(alpha) || alpha <= 0)
+		{
+			fail("the metadata of '%s' has alpha \"%s\", not a number above 0", f.path.c_str(), text.c_str());
+		}
+		return alpha;
 	}
 
 	// Turns one adapter's keys into merge ops, and rejects any key that has
@@ -434,15 +499,15 @@ private:
 		{
 			std::string gguf;
 			char        part = 0;
-			if (!map_key(kv.first, gguf, part))
+			if (!layout.map(kv.first, gguf, part))
 			{
 				if (kv.first.compare(0, 16, "diffusion_model.") == 0)
 				{
-					die("--nar-lora: '%s' is the fused ComfyUI layout (key '%s'); "
+					fail("'%s' is the fused ComfyUI layout (key '%s'); "
 					    "use the plain adapter file instead", f.path.c_str(), kv.first.c_str());
 				}
-				die("--nar-lora: key '%s' in '%s' maps to no NAR tensor",
-				    kv.first.c_str(), f.path.c_str());
+				fail("key '%s' in '%s' maps to no %s tensor",
+				    kv.first.c_str(), f.path.c_str(), layout.model);
 			}
 			Op & op = pairs[gguf];
 			op.adapter = index;
@@ -465,23 +530,23 @@ private:
 			} else {
 				if (op.a == nullptr)
 				{
-					die("--nar-lora: '%s' has a lora_B for '%s' but no lora_A",
+					fail("'%s' has a lora_B for '%s' but no lora_A",
 					    f.path.c_str(), kv.first.c_str());
 				}
 				if (op.b == nullptr)
 				{
-					die("--nar-lora: '%s' has a lora_A for '%s' but no lora_B",
+					fail("'%s' has a lora_A for '%s' but no lora_B",
 					    f.path.c_str(), kv.first.c_str());
 				}
 				if (op.a->shape.size() != 2 || op.b->shape.size() != 2)
 				{
-					die("--nar-lora: the factors for '%s' in '%s' must both be 2-D",
+					fail("the factors for '%s' in '%s' must both be 2-D",
 					    kv.first.c_str(), f.path.c_str());
 				}
 				const int r = (int) op.a->shape[0];
 				if (op.b->shape[1] != op.a->shape[0])
 				{
-					die("--nar-lora: rank mismatch for '%s' in '%s' (lora_A %lld, lora_B %lld)",
+					fail("rank mismatch for '%s' in '%s' (lora_A %lld, lora_B %lld)",
 					    kv.first.c_str(), f.path.c_str(),
 					    (long long) op.a->shape[0], (long long) op.b->shape[1]);
 				}
@@ -504,7 +569,7 @@ private:
 				: op.a->shape.size() == 2 && op.a->shape[1] == ne0 && op.a->shape[0] == ne1;
 			if (!ok)
 			{
-				die("--nar-lora: the replacement for '%s' in '%s' has shape %s, not the base's [%lld, %lld]",
+				fail("the replacement for '%s' in '%s' has shape %s, not the base's [%lld, %lld]",
 				    name.c_str(), f.path.c_str(), shape_str(op.a->shape).c_str(),
 				    (long long) ne1, (long long) ne0);
 			}
@@ -512,7 +577,7 @@ private:
 		}
 		if (op.a->shape[1] != ne0 || op.b->shape[0] != ne1)
 		{
-			die("--nar-lora: '%s' in '%s' is a %lld x %lld adapter, but the base is %lld x %lld",
+			fail("'%s' in '%s' is a %lld x %lld adapter, but the base is %lld x %lld",
 			    name.c_str(), f.path.c_str(),
 			    (long long) op.b->shape[0], (long long) op.a->shape[1],
 			    (long long) ne1, (long long) ne0);
@@ -531,7 +596,7 @@ private:
 
 	// Reads one adapter tensor and widens it to F32. The file stays on disk:
 	// only the tensor being merged is ever in memory.
-	static void read_f32(const File & f, const Entry & e, std::vector<float> & out)
+	void read_f32(const File & f, const Entry & e, std::vector<float> & out) const
 	{
 		int64_t n = 1;
 		for (int64_t d : e.shape)
@@ -544,7 +609,7 @@ private:
 		if (!file_seek64(f.fp, f.data_start + e.begin) ||
 		    fread(raw.data(), 1, nbytes, f.fp) != nbytes)
 		{
-			die("--nar-lora: cannot read tensor data from '%s'", f.path.c_str());
+			fail("cannot read tensor data from '%s'", f.path.c_str());
 		}
 		if (e.dtype == "F32")
 		{
@@ -558,7 +623,7 @@ private:
 		{
 			if (!std::isfinite(out[(size_t) i]))
 			{
-				die("--nar-lora: '%s' holds a non-finite value", f.path.c_str());
+				fail("'%s' holds a non-finite value", f.path.c_str());
 			}
 		}
 	}

@@ -9,6 +9,7 @@
 
 #include "ace_writer.hpp"
 
+#include "common/lora.hpp"
 #include "common/util.hpp"
 
 #include <algorithm>
@@ -99,7 +100,7 @@ int main(int argc, char ** argv)
 	job.seed    = 1;
 
 	std::string err;
-	AceWriter * w = ace_open(model, device, gpu, true, err);
+	AceWriter * w = ace_open(model, {}, device, gpu, true, err);
 	if (w == nullptr)
 	{
 		die("%s", err.c_str());

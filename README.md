@@ -1011,7 +1011,7 @@ Without `-m` the file is looked for beside the binary. The directory gets:
 | `score.abc` | the score. To render it, name it in a request: `"abc_file": "out/song-ace/score.abc"` |
 | `ace_plan.yaml` | the plan ACE read (caption, key, tempo, length). Given back as `plan` with the same request and seed, it gives the same score |
 | `ace_plan_followed.yaml` | that plan with the key, metre and tempo the score states instead; the command names the changes. Another plan, so it gives another score |
-| `ace_score.json` | settings, token counts, times |
+| `ace_score.json` | settings, adapters, token counts, times |
 
 ACE reads the request's `style`, `lyrics`, `seed`, `score_key` and `score_tempo`. The last
 two go into its plan and are not forced as they are for YuE2: ACE may write another key
@@ -1030,6 +1030,16 @@ one is an error:
 | `language` | code of the vocals' language (`"en"`); without it the plan chooses |
 | `plan` | a ready plan, as `ace_plan.yaml` has it. It needs a `duration`, and must agree with `score_key`, `score_tempo` and `language` where they are given |
 | `score_sampling` | `temperature` (0.7), `top_k` (30), `top_p` (0.9) of the score |
+
+**A LoRA for ACE's model: `--ace-lora LORA.safetensors[:S]`**, repeatable, on `ace-score`, `ar`, `song` and `batch`. It is merged into the
+weights when the model loads, at strength `S` (default 1, times the file's own `alpha / rank`), which takes about 10 s for a rank-64
+adapter. The keys must be `{layer}/{module}/{proj}/A` and `/B`, as in
+[HoppouAI's](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-HoppouAI-LoRA), and the model the BF16 GGUF. An adapter may want a trigger word at the start of the
+caption: give it in `ace.caption`, where YuE2 does not see it. To keep an adapter, merge it once and name the new file with `-m` or `--ace`:
+
+```bash
+convert/merge_ace_lora.py ACE-Music-V1-Flash-lm-BF16.gguf LORA.safetensors:0.8 ACE-merged.gguf
+```
 
 Caption and lyrics together may hold 4074 characters. `abc`, `abc_template`,
 `handover` and a `cot` other than `full` are refused; options that only steer YuE2 (`cfg_score`,

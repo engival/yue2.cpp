@@ -26,6 +26,7 @@ void usage(const char * argv0)
 	        "  weights have a licence of their own (NOTICE.md).\n"
 	        "\n"
 	        "  -m, --model FILE   ACE's language model GGUF (default: %s beside yue2)\n"
+	        "  --ace-lora FILE[:S]   merge a LoRA into it at strength S (1), repeatable\n"
 	        "  --seed N           in place of the request's\n"
 	        "  --device vulkan|cpu, --cpu, --gpu N\n",
 	        argv0, ACE_MODEL_FILE);
@@ -59,6 +60,8 @@ AceScoreParams parse_ace_score_args(const char * argv0, int argc, char ** argv)
 			p.artifacts = need(argc, argv, i);
 		} else if (a == "-m" || a == "--model") {
 			p.model = need(argc, argv, i);
+		} else if (a == "--ace-lora") {
+			p.lora.push_back(lora::parse_arg(need(argc, argv, i), "--ace-lora"));
 		} else if (a == "--device") {
 			p.device = need(argc, argv, i);
 		} else if (a == "--cpu") {
@@ -109,7 +112,7 @@ int run_ace_score(const AceScoreParams & p)
 
 	ggml_log_set(quiet_log, nullptr);
 	const double t0 = now_seconds();
-	AceWriter *  w  = ace_open(model, p.device, p.gpu, false, err);
+	AceWriter *  w  = ace_open(model, p.lora, p.device, p.gpu, false, err);
 	if (w == nullptr)
 	{
 		die("%s", err.c_str());
@@ -162,6 +165,10 @@ int run_ace_score(const AceScoreParams & p)
 	write_file_or_die(dir + "score.abc", written.score);
 	json out = json::object();
 	out["model"]           = std::filesystem::path(model).filename().string();
+	if (!p.lora.empty())
+	{
+		out["lora"] = lora_record(p.lora);
+	}
 	out["seed"]            = job.seed;
 	out["caption"]         = job.caption;
 	out["lyrics"]          = job.lyrics;

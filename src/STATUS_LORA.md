@@ -148,3 +148,15 @@ projection of one layer, no replacements, accepted (`1 patched, 0 replaced`).
    whose hashes differ. The adapters are recorded in a separate
    `yue2nar.lora` string (file name, strength, SHA-256), the same shape
    `config.json` uses.
+
+## `--ace-lora` (SPEC_LORA §7)
+
+`src/common/lora.hpp` holds both key layouts (`NAR_LAYOUT`, `ACE_LAYOUT`); `merge_adapters` in `src/ace_writer.cpp` runs the
+merge on the loaded model; the adapter's header is checked before the model loads. Tested with
+[HoppouAI's LoRA](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-HoppouAI-LoRA) (rank 64, alpha 64, F32, 150 pairs, all 24 layers).
+
+| item | result |
+|---|---|
+| `convert/merge_ace_lora.py` vs the author's `merge.py` arithmetic in torch, 5 tensors, one of each kind | identical |
+| runtime merge vs that baked GGUF, all 150 tensors | 41 423 of 1 371 537 408 values differ (0.003 %; float32 sum order), 184 by more than one BF16 step |
+| time added to a load | 9.9 s, one core |

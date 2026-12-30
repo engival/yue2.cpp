@@ -151,3 +151,22 @@ existing golden) unless stated. Put everything under `tests/out/lora/`.
    here). `src/STATUS_LORA.md` with the tables and exact commands.
 
 Listening tests on full songs are the coordinator's, not part of acceptance.
+
+## 7. ACE Music's language model: `--ace-lora FILE[:S]`
+
+The same merge for the model of SPEC_ACE.md. Accepted wherever that model can run: `yue2 ace-score`, `ar`, `song`,
+`batch`. Repeatable, a property of the model, not a request key. Differences from the NAR's:
+
+| | |
+|---|---|
+| keys | `{i}/{module}/{proj}/A` `[r, in]` and `/B` `[out, r]` -> `model.language_model.layers.{i}.{module}.{proj}.weight`. No replacements |
+| scale | `S * alpha / r`, `alpha` from `__metadata__`; without it `S`. A NAR adapter's metadata stays unread |
+| types | BF16, F16 or F32 targets; quantized ones are an error |
+| where | after the vendored loader, tensor by tensor: back from the device, widened, merged, narrowed, written (`merge_adapters` in `src/ace_writer.cpp`). `src/ace/` stays unmodified |
+| looped layers | stored once, so merged once; both passes see it |
+| record | `"lora"` (file, strength, sha256) in `ace_score.json` and in the `"ace"` part of `writers.json` |
+
+The keys carry no sign of what an adapter was trained for: one that turns the model into something else (HoppouAI's
+audio tokenizer has the same 300 keys) merges without an error and gives nonsense.
+
+Reference: `convert/merge_ace_lora.py`, float64, writes a merged GGUF.

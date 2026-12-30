@@ -22,10 +22,11 @@ DTYPE = {"float32": "F32", "float16": "F16", "int64": "I64"}
 
 
 def write(path: Path, tensors: dict, *, header_len: int | None = None,
-          header_bytes: bytes | None = None, truncate: int = 0) -> None:
+          header_bytes: bytes | None = None, truncate: int = 0,
+          meta: dict | None = None) -> None:
 	"""A plain safetensors file, with the hooks the malformed cases need."""
 	blob = bytearray()
-	header: dict = {}
+	header: dict = {"__metadata__": meta} if meta else {}
 	for name, array in tensors.items():
 		raw = array.tobytes()
 		header[name] = {
@@ -98,6 +99,17 @@ def main() -> int:
 	# Not an error: one layer, one projection, no replacements. SPEC_LORA 3.4
 	# ends on this -- every key must be consumed, not every tensor covered.
 	write(out / "one_tensor.safetensors", {f"{q}.lora_A": a, f"{q}.lora_B": b})
+	# --ace-lora (section 7), run with `yue2 ace-score`: name, what the message must hold.
+	ace = [("alpha_zero", "not a number above 0", {"0/mlp/up_proj/A": a, "0/mlp/up_proj/B": b}, {"alpha": "0"}),
+	       ("nar_keys", "maps to no ACE tensor", {f"{q}.lora_A": a, f"{q}.lora_B": b}, None),
+	       ("only_a", "no lora_B", {"0/mlp/up_proj/A": a}, None),
+	       ("no_layer_99", "which this model does not have", {"99/mlp/up_proj/A": a, "99/mlp/up_proj/B": b}, None),
+	       ("shape", "but the base is", {"0/mlp/up_proj/A": a, "0/mlp/up_proj/B": b}, None)]
+	(out / "ace").mkdir(exist_ok=True)
+	for name, _, tensors, meta in ace:
+		write(out / "ace" / f"{name}.safetensors", tensors, meta=meta)
+	(out / "ace" / "cases.tsv").write_text("".join(f"{out}/ace/{n}.safetensors\t{e}\n" for n, e, _, _ in ace))
+
 	print(f"valid single-tensor adapter: {out}/one_tensor.safetensors")
 
 	# The one error that needs a model rather than an adapter: a target tensor of

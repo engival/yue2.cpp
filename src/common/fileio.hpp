@@ -6,6 +6,7 @@
 #include <hash/hash.h>
 #include <nlohmann/json.hpp>
 
+#include "common/lora.hpp"
 #include "common/util.hpp"
 
 #include <filesystem>
@@ -60,6 +61,17 @@ inline std::string sha256_file_hex(const std::string & path)
 		return "";
 	}
 	return hash_sha256_hex(body.data(), body.size());
+}
+
+// The adapters a run merged, for its config.json, writers.json or ace_score.json.
+inline json lora_record(const std::vector<lora::Spec> & specs)
+{
+	json adapters = json::array();
+	for (const lora::Spec & s : specs)
+	{
+		adapters.push_back({ { "file", s.file }, { "strength", s.strength }, { "sha256", sha256_file_hex(s.file) } });
+	}
+	return adapters;
 }
 
 // python json.dumps(value, indent=2, ensure_ascii=False) + "\n".

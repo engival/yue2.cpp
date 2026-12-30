@@ -38,6 +38,7 @@ manual; this file is where things are and the rules that were learned the hard w
   score and at the codes (`writers`, a list or a cast by section name; `Runner::ace_turn`, `Runner::ace_play_turn`). `src/ace/` is vendored, unmodified: change `src/ace_writer.cpp`,
   the only file that includes it. CMake `YUE2_ACE` (default ON); OFF builds stubs. Model tests:
   `yue2-ace-writer`, `tests/ace_turns.py` (`src/STATUS_ACE.md`).
+- `SPEC_LORA.md` — `--nar-lora`, `--ace-lora`: adapters merged at load (`src/common/lora.hpp`, one key layout each).
 - `src/lyric_cursor.*` — which lyric word and score note each frame is on (attention heads L14.H10 and
   L10.H3): `cursor_trace.npy` for every song, `--live-cursor` on screen. `src/score_map.*` — the word of
   every score note and where each lyric section begins (L12.H13): `score_map.json`. `src/STATUS_CURSOR.md`.

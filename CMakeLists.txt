@@ -95,7 +95,7 @@ function(yue2_add_ace target)
 		target_sources(${target} PRIVATE src/ace_writer.cpp)
 		target_include_directories(${target} SYSTEM PRIVATE src/ace)
 		target_compile_definitions(${target} PRIVATE YUE2_HAVE_ACE)
-		target_link_libraries(${target} PRIVATE yue2-yyjson Threads::Threads)
+		target_link_libraries(${target} PRIVATE yue2-yyjson Threads::Threads vendor::nlohmann)
 	endif()
 endfunction()
 

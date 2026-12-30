@@ -73,6 +73,7 @@ struct AceScore
 };
 
 struct AceWriter;
+namespace lora { struct Spec; }      // common/lora.hpp
 
 // The file ACE's language model is looked for under when none is named.
 const char * const ACE_MODEL_FILE = "ACE-Music-V1-Flash-lm-BF16.gguf";
@@ -98,8 +99,10 @@ std::string ace_memory_error(const std::string & model, const std::string & devi
 
 // Loads the model. nullptr with `err` set when the file is not one, or when the
 // device is not to be had or has too little memory. `turns` as in
-// ace_memory_error, and no progress on stderr from then on.
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool turns, std::string & err);
+// ace_memory_error, and no progress on stderr from then on. `adapters` are merged into the
+// weights in the order given (SPEC_LORA.md §7); what is wrong with one ends the process, as --nar-lora's do.
+AceWriter * ace_open(const std::string & model, const std::vector<lora::Spec> & adapters, const std::string & device, int gpu,
+                     bool turns, std::string & err);
 void ace_close(AceWriter * w);
 
 // Everything below returns "" or the error, and an error for a call that has no
@@ -163,7 +166,7 @@ inline std::string ace_check(const AceJob &) { return "built without ACE Music s
 inline std::string ace_plan_departs(const AceJob &) { return ""; }
 inline std::string ace_model_error(const std::string &) { return ace_check(AceJob()); }
 inline std::string ace_memory_error(const std::string &, const std::string &, int, bool, uint64_t) { return ace_check(AceJob()); }
-inline AceWriter * ace_open(const std::string &, const std::string &, int, bool, std::string & err)
+inline AceWriter * ace_open(const std::string &, const std::vector<lora::Spec> &, const std::string &, int, bool, std::string & err)
 {
 	err = ace_check(AceJob());
 	return nullptr;

@@ -240,6 +240,7 @@ void usage(const char * argv0)
 	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--ace ACE.gguf]   ACE Music's language model, for a request with \"writers\"\n"
+	        "        [--ace-lora LORA.safetensors[:S]]\n"
 	        "        [--stop-runaway] [--guidance-trace] [--no-tags] [--opus-bitrate 160]\n"
 	        "        [--no-cursor-trace] [--live-cursor[=tty|plain]]\n"
 	        "        [--draft HEAD.gguf [--draft-k 2] [--draft-lambda 1] [--draft-q shaped|raw]\n"
@@ -255,6 +256,7 @@ void usage_batch(const char * argv0)
 	        "        [--low-memory[=auto|on|off]] [--piece SECONDS] [--overlap 10]\n"
 	        "        [--nar-lora LORA.safetensors[:S]]\n"
 	        "        [--ace ACE.gguf]   ACE Music's language model, for requests with \"writers\" (--parallel 1)\n"
+	        "        [--ace-lora LORA.safetensors[:S]]\n"
 	        "        [--threads N] [--greedy] [--max-abc N] [--max-semantic N]\n"
 	        "        [--continue-on-error] [--stop-runaway] [--guidance-trace] [--no-tags]\n"
 	        "        [--opus-bitrate 160]\n"
@@ -505,16 +507,7 @@ void write_config(const std::string & dir, const BatchParams & p, const ArResult
 	// --nar-lora writes exactly the config.json it always did.
 	if (!p.nar_lora.empty())
 	{
-		json adapters = json::array();
-		for (const lora::Spec & s : p.nar_lora)
-		{
-			json one = json::object();
-			one["file"]     = s.file;
-			one["strength"] = s.strength;
-			one["sha256"]   = sha256_file_hex(s.file);
-			adapters.push_back(one);
-		}
-		cfg["nar_lora"] = adapters;
+		cfg["nar_lora"] = lora_record(p.nar_lora);
 	}
 	// SPEC_DRAFT §5: only with --draft, so a run without it writes exactly the
 	// config.json it always did.
@@ -643,6 +636,8 @@ SongParams parse_song_args(const char * argv0, int argc, char ** argv)
 			p.vae_model = need(argc, argv, i);
 		} else if (a == "--ace") {
 			p.ace_model = need(argc, argv, i);
+		} else if (a == "--ace-lora") {
+			p.ace_lora.push_back(lora::parse_arg(need(argc, argv, i), "--ace-lora"));
 		} else if (a == "--noise") {
 			p.noise_path = need(argc, argv, i);
 		} else if (a == "--device") {
@@ -728,6 +723,8 @@ BatchParams parse_batch_args(const char * argv0, int argc, char ** argv)
 			p.vae_model = need(argc, argv, i);
 		} else if (a == "--ace") {
 			p.ace_model = need(argc, argv, i);
+		} else if (a == "--ace-lora") {
+			p.ace_lora.push_back(lora::parse_arg(need(argc, argv, i), "--ace-lora"));
 		} else if (a == "--device") {
 			p.device = need(argc, argv, i);
 		} else if (a == "--cpu") {
@@ -1290,6 +1287,7 @@ int run_batch(const BatchParams & given, std::vector<ArJob> jobs)
 	ArBatchParams ar_params;
 	ar_params.model             = p.ar_model;
 	ar_params.ace_model         = ace_model_path(p.ace_model);
+	ar_params.ace_lora          = p.ace_lora;
 	ar_params.device            = p.device;
 	ar_params.gpu               = p.gpu;
 	ar_params.threads           = p.threads;
@@ -1541,6 +1539,7 @@ int run_song(const SongParams & p)
 	bp.nar_model = p.nar_model;
 	bp.vae_model = p.vae_model;
 	bp.ace_model = p.ace_model;
+	bp.ace_lora  = p.ace_lora;
 	bp.device    = p.device;
 	bp.gpu       = p.gpu;
 	bp.steps     = p.steps;

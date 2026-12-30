@@ -7,6 +7,7 @@
 
 #include "common/device.hpp"
 #include "common/gguf_kv.hpp"
+#include "common/lora.hpp"
 #include "common/util.hpp"
 
 // Everything the vendored headers include, first, so that inside the namespace
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -334,7 +336,54 @@ std::string ace_memory_error(const std::string & model, const std::string & devi
 	return other > 0 ? both : text;
 }
 
-AceWriter * ace_open(const std::string & model, const std::string & device, int gpu, bool turns, std::string & err)
+// The adapters into the loaded weights, tensor by tensor: back from the device, widened,
+// merged, narrowed to the type they had. No other tensor is touched.
+static void merge_adapters(LM & lm, lora::Merge & merge)
+{
+	std::map<std::string, ggml_tensor *> tensors;
+	for (ggml_tensor * t = ggml_get_first_tensor(lm.wctx.ctx); t != nullptr; t = ggml_get_next_tensor(lm.wctx.ctx, t))
+	{
+		tensors[t->name] = t;
+	}
+	merge.bind(tensors);
+
+	std::vector<uint8_t> bytes;
+	std::vector<float>   wide;
+	for (const auto & kv : tensors)
+	{
+		if (!merge.targets(kv.first))
+		{
+			continue;
+		}
+		ggml_tensor * t = kv.second;
+		const int64_t n = ggml_nelements(t);
+		bytes.resize(ggml_nbytes(t));
+		wide.resize((size_t) n);
+		ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+		if (t->type == GGML_TYPE_BF16)
+		{
+			ggml_bf16_to_fp32_row((const ggml_bf16_t *) bytes.data(), wide.data(), n);
+		} else if (t->type == GGML_TYPE_F16) {
+			ggml_fp16_to_fp32_row((const ggml_fp16_t *) bytes.data(), wide.data(), n);
+		} else {
+			memcpy(wide.data(), bytes.data(), bytes.size());
+		}
+		merge.apply(kv.first, wide.data(), t->ne[0], t->ne[1]);
+		if (t->type == GGML_TYPE_BF16)
+		{
+			ggml_fp32_to_bf16_row(wide.data(), (ggml_bf16_t *) bytes.data(), n);
+		} else if (t->type == GGML_TYPE_F16) {
+			ggml_fp32_to_fp16_row(wide.data(), (ggml_fp16_t *) bytes.data(), n);
+		} else {
+			memcpy(bytes.data(), wide.data(), bytes.size());
+		}
+		ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+	}
+	merge.report();
+}
+
+AceWriter * ace_open(const std::string & model, const std::vector<lora::Spec> & adapters, const std::string & device, int gpu,
+                     bool turns, std::string & err)
 {
 	// The vendored loader exits on a file of another kind, and when memory runs out.
 	err = ace_model_error(model);
@@ -343,6 +392,9 @@ AceWriter * ace_open(const std::string & model, const std::string & device, int 
 	{
 		return nullptr;
 	}
+
+	lora::Merge merge(lora::ACE_LAYOUT);
+	merge.load(adapters);
 
 	quiet_progress = turns;
 	std::unique_ptr<AceWriter> w(new AceWriter());
@@ -369,6 +421,10 @@ AceWriter * ace_open(const std::string & model, const std::string & device, int 
 		err = "ACE's model was to run on " + w->device + " and got " + got;
 		ace_close(w.release());
 		return nullptr;
+	}
+	if (!merge.empty())
+	{
+		merge_adapters(w->lm, merge);
 	}
 	return w.release();
 }

@@ -1,6 +1,8 @@
 // Stage 2 — ABC plan + semantic codec tokens on libllama. SPEC_AR.md, src/STATUS_AR.md.
 #pragma once
 
+#include "common/lora.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -25,6 +27,7 @@ struct ArParams
 {
 	std::string model;
 	std::string ace_model;         // --ace: ACE Music's language model, for "writers"
+	std::vector<lora::Spec> ace_lora;   // --ace-lora, merged into it
 	std::string request_path;
 	std::string artifacts;
 	std::string dump_logits;
@@ -73,6 +76,7 @@ struct ArBatchParams
 {
 	std::string model;
 	std::string ace_model;                  // ACE Music's language model, for "writers"
+	std::vector<lora::Spec> ace_lora;       // merged into it
 	std::string device   = "vulkan";
 	int         gpu      = 0;
 	int         threads  = 0;

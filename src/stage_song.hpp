@@ -21,6 +21,7 @@ struct SongParams
 	std::string nar_model;
 	std::string vae_model;
 	std::string ace_model;           // --ace, for a request with "writers" (SPEC_ACE.md)
+	std::vector<lora::Spec> ace_lora;   // --ace-lora, merged into it
 	std::string noise_path;
 	std::string device   = "vulkan";
 	int         gpu      = 0;
@@ -51,6 +52,7 @@ struct BatchParams
 	std::string nar_model;
 	std::string vae_model;
 	std::string ace_model;           // --ace, for a request with "writers" (SPEC_ACE.md)
+	std::vector<lora::Spec> ace_lora;   // --ace-lora, merged into it
 	std::string device   = "vulkan";
 	int         gpu      = 0;
 	int         steps    = 16;
