@@ -163,6 +163,8 @@ The same merge for the model of SPEC_ACE.md. Accepted wherever that model can ru
 | scale | `S * alpha / r`, `alpha` from `__metadata__`; without it `S`. A NAR adapter's metadata stays unread |
 | types | BF16, F16 or F32 targets; quantized ones are an error |
 | where | after the vendored loader, tensor by tensor: back from the device, widened, merged, narrowed, written (`merge_adapters` in `src/ace_writer.cpp`). `src/ace/` stays unmodified |
+| when | at every load of ACE's model, so once per song that uses it, where the NAR's is once per batch |
+| checks | keys, shapes and types against the GGUF's header before anything loads (`ace_check_adapters`); a non-finite value only at the merge. All end the run, `--continue-on-error` or not |
 | looped layers | stored once, so merged once; both passes see it |
 | record | `"lora"` (file, strength, sha256) in `ace_score.json` and in the `"ace"` part of `writers.json` |
 

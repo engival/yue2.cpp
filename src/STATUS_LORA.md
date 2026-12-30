@@ -160,3 +160,12 @@ merge on the loaded model; the adapter's header is checked before the model load
 | `convert/merge_ace_lora.py` vs the author's `merge.py` arithmetic in torch, 5 tensors, one of each kind | identical |
 | runtime merge vs that baked GGUF, all 150 tensors | 41 423 of 1 371 537 408 values differ (0.003 %; float32 sum order), 184 by more than one BF16 step |
 | time added to a load | 9.9 s, one core |
+| no flag vs master, `ace-score`, 4 songs, both cards | `score.abc` identical |
+| `:0` vs no flag | identical |
+| runtime merge vs the baked GGUF, scores of 4 songs | 3 identical; 1 parts at a token where the 0.003 % decides |
+| the 5 `bad/ace` cases, `yue2 ace-score` | each with its message, before the model loads |
+| `yue2 nar --nar-lora …:0.7` vs master | latent identical; the 15 older bad cases pass |
+| sung notes: HoppouAI's 9 prompts (long captions), `:1` | all sung, 175-340 notes, at most 3 lines without |
+| 8 songs with tag captions, `:1` | 5 scores without a sung note, 1 with half its lines |
+| 4 of those 5 with a caption in sentences, `:1` | 2 sung, 2 still without a note |
+| the same 4 with tags, `:0.5` | all sung, 332-683 notes, 0-13 lines without |

@@ -1033,12 +1033,17 @@ one is an error:
 
 **A LoRA for ACE's model: `--ace-lora LORA.safetensors[:S]`**, repeatable, on `ace-score`, `ar`, `song` and `batch`. It is merged into the
 weights when the model loads, at strength `S` (default 1, times the file's own `alpha / rank`), which takes about 10 s for a rank-64
-adapter. The keys must be `{layer}/{module}/{proj}/A` and `/B`, as in
+adapter: once per song in a `batch`, since ACE's model goes when its part is written. The keys must be `{layer}/{module}/{proj}/A` and `/B`, as in
 [HoppouAI's](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-HoppouAI-LoRA), and the model the BF16 GGUF. An adapter may want a trigger word at the start of the
-caption: give it in `ace.caption`, where YuE2 does not see it. To keep an adapter, merge it once and name the new file with `-m` or `--ace`:
+caption: give it in `ace.caption`, where YuE2 does not see it. An adapter that does not fit the
+model ends the run before anything loads. `ace_score.json`, or the `ace` part of `writers.json`, records the adapter; `ace_plan.yaml` gives the same score only with
+the same one. One that was trained on long captions may write a score without a sung note for a list of tags: describe the song in sentences, or lower `S`.
+Adapters have licences of their own; none are distributed here.
+
+To keep an adapter, or for a long batch, merge it once and name the new file with `-m` or `--ace`. The new file does not say what is in it, so name it well:
 
 ```bash
-convert/merge_ace_lora.py ACE-Music-V1-Flash-lm-BF16.gguf LORA.safetensors:0.8 ACE-merged.gguf
+python3 convert/merge_ace_lora.py ACE-Music-V1-Flash-lm-BF16.gguf LORA.safetensors:0.8 ACE-merged.gguf
 ```
 
 Caption and lyrics together may hold 4074 characters. `abc`, `abc_template`,

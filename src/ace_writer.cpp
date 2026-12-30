@@ -304,6 +304,32 @@ std::string ace_model_error(const std::string & model)
 		model + " is not ACE Music's language model (architecture \"" + arch + "\", wanted \"acemusic-lm\")";
 }
 
+void ace_check_adapters(const std::string & model, const std::vector<lora::Spec> & adapters)
+{
+	if (adapters.empty())
+	{
+		return;
+	}
+	lora::Merge merge(lora::ACE_LAYOUT);
+	merge.load(adapters);
+
+	ggml_context *   shapes = nullptr;
+	gguf_init_params params = { true, &shapes };
+	gguf_context *   header = gguf_init_from_file(model.c_str(), params);
+	if (header == nullptr)
+	{
+		die("cannot read %s", model.c_str());
+	}
+	std::map<std::string, ggml_tensor *> tensors;
+	for (ggml_tensor * t = ggml_get_first_tensor(shapes); t != nullptr; t = ggml_get_next_tensor(shapes, t))
+	{
+		tensors[t->name] = t;
+	}
+	merge.bind(tensors);
+	gguf_free(header);
+	ggml_free(shapes);
+}
+
 static ggml_backend_dev_t writer_device(const std::string & device, int gpu)
 {
 	return device == "cpu" ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : vulkan_device(gpu);
@@ -393,6 +419,7 @@ AceWriter * ace_open(const std::string & model, const std::vector<lora::Spec> & 
 		return nullptr;
 	}
 
+	ace_check_adapters(model, adapters);
 	lora::Merge merge(lora::ACE_LAYOUT);
 	merge.load(adapters);
 

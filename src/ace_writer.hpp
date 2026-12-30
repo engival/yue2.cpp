@@ -92,6 +92,9 @@ std::string ace_plan_departs(const AceJob & job);
 // Why a file cannot be ACE's language model, from its header alone; "" = it can.
 std::string ace_model_error(const std::string & model);
 
+// Ends the run when an adapter does not fit the model, from the two files' headers alone.
+void ace_check_adapters(const std::string & model, const std::vector<lora::Spec> & adapters);
+
 // Whether the device has the free memory for a model, before anything is loaded:
 // "" or the error, with both numbers. `turns` = beside YuE2, whose lines and codes it reads,
 // which takes more. `other` = bytes something else is about to take.
@@ -165,6 +168,7 @@ constexpr bool ace_built = false;
 inline std::string ace_check(const AceJob &) { return "built without ACE Music support (-DYUE2_ACE=ON)"; }
 inline std::string ace_plan_departs(const AceJob &) { return ""; }
 inline std::string ace_model_error(const std::string &) { return ace_check(AceJob()); }
+inline void ace_check_adapters(const std::string &, const std::vector<lora::Spec> &) {}
 inline std::string ace_memory_error(const std::string &, const std::string &, int, bool, uint64_t) { return ace_check(AceJob()); }
 inline AceWriter * ace_open(const std::string &, const std::vector<lora::Spec> &, const std::string &, int, bool, std::string & err)
 {

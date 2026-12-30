@@ -5909,6 +5909,7 @@ struct Runner
 	AceWriter * ace = nullptr;
 	std::string ace_model;
 	std::vector<lora::Spec> ace_lora;
+	json                    ace_lora_files;      // their record, hashed once per run
 	std::string ace_device;
 	int         ace_gpu = 0;
 
@@ -8562,7 +8563,11 @@ void Runner::ace_free(JobState & js)
 	js.ace_stats["model"]         = std::filesystem::path(ace_model).filename().string();
 	if (!ace_lora.empty())
 	{
-		js.ace_stats["lora"] = lora_record(ace_lora);
+		if (ace_lora_files.is_null())
+		{
+			ace_lora_files = lora_record(ace_lora);
+		}
+		js.ace_stats["lora"] = ace_lora_files;
 	}
 	js.ace_stats["plan_tokens"]   = st.plan_tokens;
 	js.ace_stats["plan_seconds"]  = st.plan_seconds;
@@ -11207,7 +11212,8 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 
 	llama_log_set(quiet_log, nullptr);      // looking at a device's memory brings its backend up
 
-	int rejected = 0;
+	int  rejected   = 0;
+	bool ace_wanted = false;
 	auto reject = [&](size_t i, const std::string & err)
 	{
 		if (!p.continue_on_error)
@@ -11246,7 +11252,11 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 			ace_err = ace_err.empty() ? ace_check(job) : ace_err;
 			ace_err = ace_err.empty() && p.ace_model.empty() ? "\"writers\" with ACE needs its model: --ace FILE" : ace_err;
 			ace_err = ace_err.empty() ? ace_model_error(p.ace_model) : ace_err;
-			lora::Merge(lora::ACE_LAYOUT).load(p.ace_lora);      // an unusable adapter ends the run here
+			if (ace_err.empty() && !ace_wanted)
+			{
+				ace_check_adapters(p.ace_model, p.ace_lora);      // an unusable adapter ends the run here
+				ace_wanted = true;
+			}
 			// Beside YuE2's weights at least; ace_open looks again when the score gets there.
 			std::error_code ec;
 			const uint64_t  own = std::filesystem::file_size(p.model, ec);
@@ -11317,6 +11327,11 @@ int run_ar_batch(const ArBatchParams & p, const std::vector<ArJob> & jobs,
 				reject(i, strf("%s: %s", jobs[i].request_path.c_str(), keep_err.c_str()));
 			}
 		}
+	}
+
+	if (!p.ace_lora.empty() && !ace_wanted)
+	{
+		fprintf(stderr, "warning: --ace-lora is not used: no request here has ACE in \"writers\"\n");
 	}
 
 	// SPEC_GUIDANCE §2.4: a guided job needs the whole context to itself, since
