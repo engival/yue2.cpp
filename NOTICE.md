@@ -86,3 +86,6 @@ DLLs (Windows); their license texts are in the archive's `licenses/` directory.
   "ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement,
   Copyright © 2026 TimeDomain, Inc. All Rights Reserved."
   [The agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) — read it before use.
+- **[ACE Music v1 Flash LM, HoppouAI LoRA](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-HoppouAI-LoRA)**, by HoppouAI
+  (`--ace-lora`) — a Model Derivative of ACE Music v1 Flash, https://acemusic.ai, under the same agreement and
+  copyright notice. A GGUF that `convert/merge_ace_lora.py` writes from the two is one as well.

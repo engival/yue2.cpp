@@ -39,7 +39,8 @@ single sections, in languages YuE2 can't sing too, while YuE2 renders the sound 
 the three parts behind it).
 
 **Recipes:** [keep an intro you like and let YuE2 or ACE sing the rest](docs/COOKBOOK_KEEP_INTRO.md) ·
-[change the style mid-song](docs/COOKBOOK_STYLE_CHANGE.md) · [work with scores](docs/SCORE_RECIPES.md)
+[change the style mid-song](docs/COOKBOOK_STYLE_CHANGE.md) · [work with scores](docs/SCORE_RECIPES.md) ·
+[a LoRA for ACE's score writer](docs/COOKBOOK_ACE_LORA.md)
 
 ## Quick start
 
@@ -1055,7 +1056,8 @@ adapter: once per song in a `batch`, since ACE's model goes when its part is wri
 caption: give it in `ace.caption`, where YuE2 does not see it. An adapter that does not fit the
 model ends the run before anything loads. `ace_score.json`, or the `ace` part of `writers.json`, records the adapter; `ace_plan.yaml` gives the same score only with
 the same one. One that was trained on long captions may write a score without a sung note for a list of tags: describe the song in sentences, or lower `S`.
-Adapters have licences of their own; none are distributed here.
+Step by step with HoppouAI's, download and licence included: [docs/COOKBOOK_ACE_LORA.md](docs/COOKBOOK_ACE_LORA.md).
+Adapters have licences of their own (NOTICE.md); none are distributed here.
 
 To keep an adapter, or for a long batch, merge it once and name the new file with `-m` or `--ace`. The new file does not say what is in it, so name it well:
 
