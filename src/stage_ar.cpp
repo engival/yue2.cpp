@@ -598,6 +598,7 @@ struct TplSeg
 	int         bars = 0;        // hole / chords: the bar count its line must have
 	std::string above;           // hole / chords: the body line the budget scales from
 	Meter       meter;           // hole / chords: the meter in force where it sits
+	bool        ace  = false;    // continue: ACE Music writes the rest (%%ace-continue)
 };
 
 struct BarCount
@@ -1105,17 +1106,17 @@ static std::string parse_template(const std::string & text, std::vector<TplSeg> 
 		lineno++;
 
 		const std::string trimmed = trim_line(line);
-		// Past %%yue2-continue the score is the model's: nothing may follow it but
+		// Past %%yue2-continue or %%ace-continue the score is the model's: nothing may follow it but
 		// blank lines (§2).
 		if (!segs.empty() && segs.back().kind == TPL_CONTINUE)
 		{
 			if (!trimmed.empty())
 			{
-				return strf("line %zu: %%%%yue2-continue must be the template's last line", lineno);
+				return strf("line %zu: %%%%%s-continue must be the template's last line", lineno, segs.back().ace ? "ace" : "yue2");
 			}
 			continue;
 		}
-		if (!starts_with(trimmed, "%%yue2-"))
+		if (!starts_with(trimmed, "%%yue2-") && !starts_with(trimmed, "%%ace-"))
 		{
 			// A primer is context, not score: it may not decide a hole's meter or
 			// its default bar count (SPEC_TEMPLATE §2 — the block is dropped, so a
@@ -1160,14 +1161,15 @@ static std::string parse_template(const std::string & text, std::vector<TplSeg> 
 			in_primer = false;
 			continue;
 		}
-		if (trimmed == "%%yue2-continue")
+		if (trimmed == "%%yue2-continue" || trimmed == "%%ace-continue")
 		{
 			if (in_primer)
 			{
-				return strf("line %zu: %%%%yue2-continue inside a primer block", lineno);
+				return strf("line %zu: %s inside a primer block", lineno, trimmed.c_str());
 			}
 			TplSeg seg;
 			seg.kind = TPL_CONTINUE;
+			seg.ace  = trimmed == "%%ace-continue";
 			segs.push_back(seg);
 			continue;
 		}
@@ -1751,6 +1753,7 @@ struct WriterTurns
 	ScoreClock               clock;
 	std::string              line;         // the line being written, as far as it has come
 	std::vector<WriterTurn>  turns;        // the last one is the turn in progress
+	int                      given = 0;    // lines a template gave (or its holes got) before the first turn
 
 	bool ace() const { return !turns.empty() && turns.back().ace; }
 };
@@ -1879,6 +1882,19 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 		}
 	}
 	return t.ace() != before;
+}
+
+// The opening of a score, given whole: it is nobody's turn, and the writer of the section it ends in goes on.
+static void writers_given(WriterTurns & t, const std::string & text)
+{
+	for (size_t from = 0; from < text.size();)
+	{
+		const size_t end = std::min(text.find('\n', from), text.size() - 1) + 1;
+		writers_read(t, text.substr(from, end - from));      // a line at a time: it reads up to one change of hands
+		from = end;
+	}
+	t.given = t.clock.line;
+	t.turns.assign(1, { t.ace(), "", 0, t.given + 1, t.given });
 }
 
 // The turn that has just begun is not taken: the writer before goes on, YuE2 when
@@ -3353,6 +3369,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		                  { "first_line", w.first }, { "last_line", w.last } });
 	}
 	json out = { { "entries", entries }, { "turns", turns } };
+	if (t.given > 0)
+	{
+		out["given_lines"] = t.given;
+	}
 	if (t.cast.on)
 	{
 		out["cast"] = cast;
@@ -4699,6 +4719,34 @@ static std::string parse_request_json(const json & root, const std::string & whe
 		req.writers_score = req.cast.on ? writers.contains("score")
 		                    : std::any_of(writers.begin(), writers.end(), [](const json & e) { return e.contains("score"); });
 	}
+	// %%ace-continue is a "score" in "writers": ACE writes all that is left. (A template's errors are validate_request's.)
+	std::vector<TplSeg> segs;
+	if (req.has_tpl && parse_template(req.abc_template, segs).empty() && !segs.empty() && segs.back().ace)
+	{
+		if (req.writers_score)
+		{
+			return strf("%s: \"writers\" has a \"score\" and the \"abc_template\" ends in %%%%ace-continue, which gives all of the rest to ACE: "
+			            "end it in %%%%yue2-continue, and \"writers\" says who goes on", path);
+		}
+		if (req.writers.empty())
+		{
+			req.cast.on = true;
+			CastKey rest;
+			rest.name = "*";
+			rest.ace  = true;
+			req.cast.score.push_back(rest);
+		} else {
+			if (!req.writers[0].section.empty())
+			{
+				req.writers.insert(req.writers.begin(), WriterEntry());
+			}
+			for (WriterEntry & e : req.writers)
+			{
+				e.ace = true;
+			}
+		}
+		req.has_writers = req.writers_score = true;
+	}
 	if (root.contains("ace") && !root["ace"].is_null())
 	{
 		AceJob            job;
@@ -4855,9 +4903,11 @@ static std::string validate_request(const Request & r)
 	// SPEC_ACE §2.
 	if (r.has_writers)
 	{
+		std::vector<TplSeg> segs;      // parsed without an error above
+		const bool          ends = r.has_tpl && (!parse_template(r.abc_template, segs).empty() || segs.empty() || segs.back().kind != TPL_CONTINUE);
 		const std::pair<bool, const char *> refused[] = {
 			{ r.has_abc && r.writers_score, "\"abc\" and a \"score\": the score is given, so nobody writes one. \"semantic\" is" },
-			{ r.has_tpl && r.writers_score, "\"abc_template\" and a \"score\": the template says who writes what. \"semantic\" is" },
+			{ ends && r.writers_score, "a \"score\" and an \"abc_template\" that does not end in %%yue2-continue: nothing is left to write. \"semantic\" is" },
 			{ score_guided(r), "\"cfg_score\": the score's guidance would have to follow every turn" },
 			{ r.has_handover,  "\"handover\": every take of one sings the base take's score" },
 			{ r.cot != "full", "\"cot\" other than full: ACE writes a melody and its accompaniment" },
@@ -5899,6 +5949,8 @@ struct Runner
 
 	// SPEC_ACE §3: ACE's turn at the score, and its model freed.
 	void        ace_turn(Seq & q);
+	void        continue_writers(Seq & q);
+	std::vector<llama_token> score_tokens(const Seq & q) const;
 	std::string ace_write_turn(Seq & q);
 	void        ace_free(JobState & js);
 	void        ace_done(JobState & js);
@@ -6891,6 +6943,16 @@ void Runner::score_done(Seq & q, bool closed, const std::vector<llama_token> & u
 {
 	JobState & js = (*states)[q.job];
 	GenStats & st = js.st_abc;
+	if (js.is_template)      // written on in turns (continue_writers)
+	{
+		js.tpl.continued_tokens = (int) (q.history.size() - tokenize(vocab, js.tpl_text, "template score").size());
+		js.tpl.sampled_tokens  += js.tpl.continued_tokens;
+		js.tpl_text             = detokenize(vocab, q.history);
+		st.truncated            = !closed;
+		q.seg++;
+		template_done(q);
+		return;
+	}
 
 	st.seconds        = now_seconds() - q.t_phase0;
 	st.content_tokens = (int) q.history.size();
@@ -7481,6 +7543,12 @@ void Runner::start_continue(Seq & q)
 		give(q, text, GIVE_SCORE, "hole tail");
 	}
 
+	if ((*states)[q.job].req.writers_score)
+	{
+		continue_writers(q);
+		return;
+	}
+
 	// q.seg stays on the continue segment: abc_fits / sem_fits read the suffix
 	// sums at q.seg + 1, which is the end of the template (nothing left to feed).
 	q.tpl_cont = true;
@@ -7491,6 +7559,34 @@ void Runner::start_continue(Seq & q)
 		return;
 	}
 	continue_token(q, sample(q, llama_get_logits_ith(ctx, q.i_batch)));
+}
+
+// The same with a "score" in "writers": a plain score phase in turns goes on from the text so far, which the slot
+// reads anew without what the holes left there. score_done brings it back to template_done.
+void Runner::continue_writers(Seq & q)
+{
+	JobState & js = (*states)[q.job];
+	llama_memory_seq_rm(mem, q.slot, -1, -1);
+	q.pos     = 0;
+	q.history = tokenize(vocab, js.tpl_text, "template score");
+	q.step    = (int) q.history.size();
+	js.ace_bars = vocal_bars(js.tpl_text).bars;      // not YuE2's own, for the runaway stop
+	writers_given(js.writers, js.tpl_text);
+	if (js.writers.ace())
+	{
+		ace_turn(q);
+		return;
+	}
+	const std::vector<llama_token> song = score_tokens(q);
+	feed(q, song, song.size(), "abc");
+}
+
+// The prefix of the score phase and the score so far.
+std::vector<llama_token> Runner::score_tokens(const Seq & q) const
+{
+	std::vector<llama_token> out = (*states)[q.job].prefix_abc;
+	out.insert(out.end(), q.history.begin(), q.history.end());
+	return out;
 }
 
 void Runner::continue_token(Seq & q, llama_token token)
@@ -7731,10 +7827,13 @@ void Runner::given_score_enter(Seq & q)
 	}
 	if (js.req.has_writers)
 	{
-		// Read as if YuE2 had written it, then nobody has.
-		js.writers = writers_start(js.req.writers, js.req.cast);
-		writers_read(js.writers, js.abc_text + "\n");
-		js.writers.turns.clear();
+		if (!js.req.writers_score)
+		{
+			// Read as if YuE2 had written it, then nobody has.
+			js.writers = writers_start(js.req.writers, js.req.cast);
+			writers_read(js.writers, js.abc_text + "\n");
+			js.writers.turns.clear();
+		}
 		codes_cast(q);
 		if (!js.keep_codes.empty())
 		{
@@ -8009,8 +8108,8 @@ std::string Runner::ace_write_turn(Seq & q)
 	const double             t0     = now_seconds();
 	const std::string        before = detokenize(vocab, q.history);
 	const WriterTurn         turn   = js.writers.turns.back();
-	const std::string        from   = turn.section.empty() ? "the start" : strf("%% %s %d", turn.section.c_str(), turn.nth);
-	std::vector<llama_token> unfed  = q.pos == 0 ? js.prefix_abc : std::vector<llama_token>(1, q.next);
+	const std::string        from   = turn.section.empty() ? (js.writers.given > 0 ? "the end of the given opening" : "the start") : strf("%% %s %d", turn.section.c_str(), turn.nth);
+	std::vector<llama_token> unfed  = q.pos == 0 ? score_tokens(q) : std::vector<llama_token>(1, q.next);
 
 	// YuE2 writes this section itself: the slot and the pending token are as they were.
 	auto refuse = [&](const char * why)
@@ -8021,7 +8120,7 @@ std::string Runner::ace_write_turn(Seq & q)
 		writers_refuse(js.writers, strf("ACE did not write: %s", why));
 		if (q.pos == 0)
 		{
-			feed(q, js.prefix_abc, js.prefix_abc.size(), "abc");
+			feed(q, unfed, unfed.size(), "abc");
 		}
 	};
 

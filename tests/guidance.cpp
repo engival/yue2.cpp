@@ -838,7 +838,15 @@ const RequestCase REQUEST_CASES[] =
 	{ KEEP_ABC ", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, \"sections\": [{\"section\": \"verse\", \"style\": \"brass band\"}], "
 	  "\"writers\": {\"semantic\": {\"*\": \"ace\"}}", "\"writers\" is not supported with \"semantic_keep\" and \"sections\"", "kept codes and sections" },
 	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-gen bars=4\\n\", \"writers\": [{\"score\": \"ace\"}]",
-	  "\"writers\" is not supported with \"abc_template\"", "a template" },
+	  "that does not end in %%yue2-continue", "a template with nothing left to write" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%yue2-continue\\n\", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}, "
+	  "\"writers\": {\"score\": {\"*\": \"ace\"}}", nullptr, "ACE writes a given opening on, YuE2 sings behind kept codes" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%ace-continue\\n\", \"semantic_keep\": {\"file\": \"r/semantic.npy\", \"frames\": 100}",
+	  nullptr, "%%ace-continue says the same" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%ace-continue\\n\", \"writers\": {\"semantic\": {\"verse\": \"ace\"}}", nullptr, "%%ace-continue and a cast of the codes" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%ace-continue\\n\", \"writers\": {\"score\": {\"*\": \"yue2\"}}", "which gives all of the rest to ACE", "two say who goes on" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%ace-continue\\nz|\\n\"", "%%ace-continue must be the template's last line", "bars behind it" },
+	{ "\"abc_template\": \"X:1\\nK:C\\n%%ace-continue\\n\", \"cot\": \"melody\"", "\"writers\" is not supported with \"cot\"", "ACE writes both voices" },
 	{ "\"cfg_score\": 2, \"negative_lyrics\": true, \"writers\": [{\"score\": \"ace\"}]",
 	  "\"writers\" is not supported with \"cfg_score\"", "a guided score" },
 	{ "\"handover\": [{\"section\": \"verse\", \"nth\": 2, \"style\": \"brass band\"}], "

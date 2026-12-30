@@ -127,7 +127,7 @@ combine:
 | key | what it does |
 |---|---|
 | `abc` | sing this score instead of writing one |
-| `abc_template` | a partly written score: `%%yue2-gen` / `%%yue2-chords` lines are holes, `%%yue2-continue` ends an opening |
+| `abc_template` | a partly written score: `%%yue2-gen` / `%%yue2-chords` lines are holes, `%%yue2-continue` ends an opening YuE2 writes on, `%%ace-continue` one that ACE Music does |
 | `score_key` | force the key (`"Gm"`); the model writes the rest of the score |
 | `score_tempo` | force the tempo (`90`); the model writes the rest of the score |
 | `score_temperature` | sampling temperature of the score phase (default `0.7`) |
@@ -212,7 +212,8 @@ turns out to be the tether that matters.
 A template whose last line is `%%yue2-continue` is an opening rather than a
 form: the lines above it are fed as the score's beginning and the model writes
 the rest freely, as it would with no score at all. The opening need not be
-well-formed; the result shows what the model makes of it.
+well-formed; the result shows what the model makes of it. With `%%ace-continue` ACE Music writes the rest instead
+(its model is needed: "Let ACE Music write the score").
 `%%yue2-chords` in place of a Vocal body line asks for the harmony of a given
 accompaniment: the model is shown the Ins line under it first, writes a line of
 rests carrying chord symbols, and that line is put back above the Ins line, as
@@ -1074,7 +1075,7 @@ build/yue2 song --request song.json --out song.flac --ace .../ACE-Music-V1-Flash
 - An error in ACE's turn ends that song only, with `--continue-on-error`. A damaged GGUF ends the program from
   within ACE's loader.
 
-Not with `abc` (nor `semantic_keep`, which needs it; but see "Cast the sections by name" for all three), `abc_template`, `cfg_score`, `handover`, `cot` other than
+Not with `abc` (nor `semantic_keep`, which needs it; but see "Cast the sections by name" for all three), an `abc_template` that does not end in `%%yue2-continue`, `cfg_score`, `handover`, `cot` other than
 `full`, `--draft` or several songs side by side.
 
 ### Play the song in turns (`"semantic"` in `writers`)
@@ -1172,7 +1173,7 @@ and ACE sings all the rest.
 - The kept codes should be of the same opening bars as `abc` has. Whose codes they are doesn't matter. Cut a little before the first word.
 - They count as the song's first frames: `codes` in `writers.json` begins behind them, and a change of hands is never put inside them.
 - The score can be written on in the same request: instead of `abc`, `abc_template` with the opening bars of the kept intro and `%%yue2-continue` as its last
-  line. YuE2 writes the rest, then ACE sings it. `seed` is the score's, `ace.seed` the singing's: keep one, change the other. To choose among
+  line. YuE2 writes the rest, then ACE sings it. With `%%ace-continue` as the last line ACE writes the rest, and without `writers` YuE2 sings it. `seed` is the score's, `ace.seed` the singing's: keep one, change the other. To choose among
   scores first, make several with `yue2 ar --max-semantic 1` and give the best one's `score.abc` as `abc`.
 - Not together with `sections`.
 

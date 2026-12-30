@@ -4,7 +4,7 @@ You have a render whose first seconds are just right, and want a whole song that
 words sung better, other words, or another language. One request does it:
 
 1. the first seconds of that render are kept as they were performed (`semantic_keep`);
-2. YuE2 reads the intro's bars and writes the rest of the score (`abc_template`);
+2. YuE2 or ACE Music reads the intro's bars and writes the rest of the score (`abc_template`);
 3. YuE2 sings the rest, or ACE Music does (`writers`);
 4. YuE2 renders all of it as one piece of audio, so the kept part and the new part share one sound.
 
@@ -16,7 +16,8 @@ Why ACE: YuE2 sings English and Chinese well, but not every language. ACE Music 
 Render with `--artifacts DIR`; the directory has all that is needed.
 
 - **The bars.** Copy the start of `DIR/score.abc` up to the end of the intro into `opening.abc`: the header, and the
-  first section's lines for both voices, as they are. Add a last line: `%%yue2-continue`.
+  first section's lines for both voices, as they are. Add a last line that says who writes the rest of the score:
+  `%%yue2-continue` or `%%ace-continue`.
 - **The performance.** `DIR/semantic.npy` holds the codes, 25 for each second. Listen for the first sung word and
   take a moment just before it: 19 s is `"frames": 475`.
 
@@ -61,6 +62,20 @@ Beside the binary it is found by itself; anywhere else, name it with `--ace FILE
 
 - Write the lyrics in the language's normal spelling, and always give `language`.
 - `*` is every section. `{ "verse": "ace", "*": "yue2" }` gives ACE the verses only (README, "Cast the sections by name").
+
+## 2c. ACE Music writes the rest of the score, YuE2 sings it
+
+The request of 2a, and `opening.abc` ends in `%%ace-continue` instead of `%%yue2-continue`. That is all: ACE composes from the
+intro's bars on, YuE2 performs. It needs ACE's language model too. An `ace` block can be added for its caption and seed;
+without one, ACE gets the `style`. With the `writers` of 2b as well, ACE both writes and sings.
+
+To share the score out by section, end the file in `%%yue2-continue` and name the writers:
+
+```json
+  "writers": { "score": { "chorus": "yue2", "*": "ace" } }
+```
+
+The writer of the section the opening ends in goes on from there.
 
 ## 3. Try again without losing what is good
 

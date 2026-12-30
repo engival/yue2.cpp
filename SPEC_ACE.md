@@ -60,7 +60,7 @@ Opt-in. A request without `writers` is bit-identical to before and loads nothing
   ready plan. `rewrite_caption` (default true): false makes the plan carry the
   caption as written. `score_sampling`: temperature, top_k, top_p. `language`: of the
   vocals, a code like `en`, forced in the plan; without it ACE's plan chooses.
-- Unknown keys, and a `score` in `writers` beside `abc` or `abc_template` (but see "A given score"), `cfg_score`, `cot` other than
+- Unknown keys, and a `score` in `writers` beside `abc` or an `abc_template` that does not end in `%%yue2-continue` (see "A given score" and "A given opening"), `cfg_score`, `cot` other than
   `full`, `handover` (its legs share one take's score), `--draft`: request errors, before
   anything loads, until a milestone lifts them.
 
@@ -117,6 +117,12 @@ a request error. It is what an A/B test needs: one score, two casts. The codes a
 the first turn, by writer and first frame, that only one of the two songs has: from frame 0 if they open with different writers.
 They are not those of the render the score came from: a score written token by token leaves other rounding behind than one that
 is read. ACE's plan is written anew for a given score unless `ace.plan` is given.
+
+**A given opening.** With an `abc_template` that ends in `%%yue2-continue`, `score` says who writes what is left: the opening is
+nobody's turn, the writer of the section it ends in goes on, and turns are taken from there as in §3. `writers.json` has
+`given_lines`, and the first turn begins behind them. `%%ace-continue` as the last line is the short form of `{ "score": { "*": "ace" } }`,
+and a request error beside another `score`. The finished score is then read into an empty slot, as any template's is, so `semantic_keep`
+and a cast of the codes work as with a given score. YuE2 going on alone gives what the template without `writers` gives.
 
 ## 3. Turn-taking on the score
 

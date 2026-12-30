@@ -13,12 +13,13 @@
 #	- one given score, two casts: the codes are the same up to the first turn that only one
 #	  writers.json has (writer and first frame), from the first frame on if they open with different writers, and every section is played by whom the cast names, in order;
 #	- "semantic_keep" and a cast: ACE behind codes it was given plays what it played there, and the section they end in goes on;
+#	- a template's opening is written on by whom the cast names, and kept codes behind it are kept;
 #	- a look for a section that has not begun yet leaves no trace in YuE2's codes;
 #	- a section of the lyrics that the score has no label for is found by its words;
 #	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
 #	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Twenty-six runs, about seven minutes on a desktop card. Exit 0 = every case held.
+# Thirty-two runs, about eight minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -45,7 +46,7 @@ failures = 0
 def check(ok, what):
 	global failures
 	failures += not ok
-	print("ok  " if ok else "FAIL", what)
+	print("ok  " if ok else "FAIL", what, flush=True)
 
 
 # The number of bars in a line of notes; "Zn" is n bars.
@@ -231,6 +232,24 @@ def main():
 		again = run("keep_given", {"semantic": {"*": "ace"}}, frames=at + 200, more=dict(more, abc=read(out, "score.abc").decode(), abc_template=None))
 		check(read(out, "score.abc").decode().startswith(opening[:opening.index("%%yue2")]) and codes(out)[:at] == one[:at] and
 			len(codes(out)) == at + 200 and codes(out) == codes(again), "keep_template: score, %d kept codes and ACE's in one request" % at)
+		# The same opening, written on in turns: by YuE2 as without "writers", and by ACE, whoever sings behind the kept codes.
+		own = run("goes_on_own", frames=at + 50, more=more)
+		out = run("goes_on_yue2", {"score": {"*": "yue2"}}, frames=at + 50, more=more)
+		check(read(out, "score.abc") == read(own, "score.abc") and codes(out) == codes(own), "goes_on_yue2: as the template alone")
+		text = opening[:opening.index("%%yue2")]
+		for name, cast in (("goes_on_ace", {"score": {"*": "ace"}}), ("goes_on_both", {"score": {"*": "ace"}, "semantic": {"*": "ace"}}),
+				("goes_on_mixed", {"score": {"chorus": "yue2", "*": "ace"}})):
+			out = run(name, cast, frames=at + 50, more=more)
+			w = json.loads(read(out, "writers.json"))
+			ends = [bars(line) for line in score(out) if "|" in line and not line.startswith(("%", "V:"))]
+			check(read(out, "score.abc").decode().startswith(text) and w["given_lines"] == text.count("\n") and
+				w["turns"][0]["first_line"] == w["given_lines"] + 1 and any(t["writer"] == "ace" for t in w["turns"]) and
+				(name != "goes_on_mixed" or len(w["turns"]) > 1) and sum(ends[::2]) == sum(ends[1::2]) and
+				codes(out)[:at] == one[:at] and len(codes(out)) == at + 50,
+				"%s: %d lines given, %s; %d kept codes" % (name, w["given_lines"], ", ".join("%s %d-%d" % (t["writer"], t["first_line"], t["last_line"]) for t in w["turns"]), at))
+		out = run("ace_continue", frames=at + 50, more=dict(more, abc_template=text + "%%ace-continue\n"))
+		ace = os.path.join(root, "goes_on_ace")
+		check(read(out, "score.abc") == read(ace, "score.abc") and codes(out) == codes(ace), "ace_continue: %%ace-continue is goes_on_ace")
 		inside = (at + end) // 2
 		out = run("keep_cast", {"semantic": casts[0]}, frames=4000, more=keep(inside))
 		turns = json.loads(read(out, "writers.json"))["codes"]

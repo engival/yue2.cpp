@@ -50,6 +50,8 @@ melody instead of introducing it, and the chord symbols on the resting vocal lin
 above a hole already supply the tune's harmony, so the primer is kept as
 specified but not recommended.
 
+**Continue by ACE.** `%%ace-continue` is `%%yue2-continue` with `"writers": {"score": {"*": "ace"}}` (SPEC_ACE §2): a request error beside a `score` in `writers`.
+
 **Continue.** `%%yue2-continue` as the last line ends the given part of the score
 and hands the rest to the model: from there it samples as the plain score phase
 does, one token at a time with `ABC_END` allowed, no line checks and no bar
