@@ -162,6 +162,20 @@ and a cast of the codes work as with a given score. YuE2 going on alone gives wh
 - `score.abc` is one plain score. `result.json` gets a `writers` block: who wrote
   which lines; the ACE plan is kept as `ace_plan.yaml`.
 
+## 3a. One voice each
+
+In a cast, a value of `score` may be `{ "vocal": "yue2", "ins": "ace" }`: in those sections YuE2 writes everything but the blocks of the
+`Ins` voice, which are ACE's. A score's sections are blocks of about four bars, `V: Vocal`, then `V: Ins`, and the two have equally many
+bars in every block (31214 blocks looked at, no exception). So:
+
+- YuE2 writes the labels, the `V:` lines, the Vocal blocks with the chord names in them, and decides when the score ends. After a `V: Ins` line that
+  leaves Vocal ahead, ACE is fed what it has not read and writes until Ins has caught up, at a line end. Then YuE2 goes on.
+- ACE's block is held to Vocal's bars: too long is cut at the bar line, too short, or broken off by another line or the end of the score, is
+  filled up with rests. ACE's state is copied before every block; for a mended one it goes back and reads that.
+- The chords, written into Vocal, are YuE2's. An intro is mostly its chords and its Ins line, so `"intro": "ace"` beside `"*"` split is the usual cast.
+- The blocks are no turns in `writers.json`: the turn has `"ins": "ace"`, and `ins_blocks` counts them.
+- The other way round, and a list of entries, are request errors. Without room for a block YuE2 writes both voices from there, with a warning.
+
 ## 4. ACE in the semantic phase
 
 An entry with `"semantic": "ace"`: from that section's first frame ACE writes the

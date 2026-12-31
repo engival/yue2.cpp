@@ -321,6 +321,8 @@ struct WriterEntry
 	float             sure   = 0;        // the map's confidence
 	std::vector<char> notes  = {};       // per note of the score: whether it is the section's
 	std::string       why    = "";       // why it was not found that way
+
+	bool ins = false;             // YuE2 has the score but for the Ins voice, which is ACE's (SPEC_ACE §3a)
 };
 
 // "writers" as a cast by section name (SPEC_ACE §2). Its entries are made as the score's labels come.
@@ -331,6 +333,7 @@ struct CastKey
 	int         lead = CODES_LEAD;
 	int         met  = 0;         // the sections it decided on
 	std::string why  = "";        // why it met none, if the lyrics have it
+	bool        ins  = false;     // of the score: YuE2's but for the Ins voice, which is ACE's
 };
 
 struct WriterCast
@@ -1743,6 +1746,7 @@ struct WriterTurn
 	int         nth;
 	int         first;            // lines of the score
 	int         last;
+	bool        ins = false;      // YuE2's, with blocks of ACE's in the Ins voice
 };
 
 struct WriterTurns
@@ -1755,7 +1759,16 @@ struct WriterTurns
 	std::vector<WriterTurn>  turns;        // the last one is the turn in progress
 	int                      given = 0;    // lines a template gave (or its holes got) before the first turn
 
-	bool ace() const { return !turns.empty() && turns.back().ace; }
+	// A section whose Ins voice is ACE's (SPEC_ACE §3a). A block of it is no turn of its own.
+	bool split  = false;                   // the section in progress is one
+	bool over   = false;                   // ACE has no room left: YuE2 writes both voices
+	bool ins    = false;                   // ACE is to write a block, `ahead` bars
+	int  ahead  = 0;                       // bars Vocal is ahead of Ins
+	int  blocks = 0;                       // that ACE wrote,
+	int  played = 0;                       // of them with a note,
+	int  mended = 0;                       // and those cut or filled up to the bars of Vocal
+
+	bool ace() const { return !turns.empty() && (ins || turns.back().ace); }
 };
 
 // The key that decides on a section: "verse 2" goes before "verse", and "*" is for what no
@@ -1809,7 +1822,8 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 	{
 		return false;      // a request without "writers"
 	}
-	const bool before = t.ace();
+	const bool writer = t.ace();
+	const bool before = t.turns.back().ace;
 	for (const char c : text)
 	{
 		if (c != '\n')
@@ -1817,7 +1831,20 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 			t.line += c;
 			continue;
 		}
+		const int         sung = t.clock.bars;
 		const std::string name = clock_line(t.clock, t.line);
+		const bool        body = is_body_line(t.line);
+		if (body)
+		{
+			t.ahead += t.clock.vocal ? t.clock.bars - sung : -count_bars(t.line, t.clock.meter).bars;
+		}
+		if (t.ins)
+		{
+			t.ins = t.ahead > 0 && (body || t.line.find_first_not_of(" \t\r") == std::string::npos);
+		} else if (t.split && !t.over && !body && !t.clock.vocal && t.ahead > 0 && t.line.compare(0, 2, "V:") == 0) {
+			t.ins = true;
+			t.turns.back().ins = true;
+		}
 		t.line.clear();
 		WriterTurn & turn = t.turns.back();
 		turn.last = t.clock.line;
@@ -1838,6 +1865,7 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 			if (pen != nullptr)
 			{
 				e.ace = pen->ace;
+				e.ins = pen->ins;
 				pen->met++;
 			}
 			if (play != nullptr)
@@ -1875,13 +1903,14 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 				}
 			}
 			t.next  = at + 1;
-			if (e.ace != t.ace())
+			t.split = e.ins;
+			if (e.ace != before)
 			{
 				t.turns.push_back({ e.ace, name, t.clock.seen[name], t.clock.line + 1, t.clock.line });
 			}
 		}
 	}
-	return t.ace() != before;
+	return t.ace() != writer;
 }
 
 // The opening of a score, given whole: it is nobody's turn, and the writer of the section it ends in goes on.
@@ -1894,7 +1923,51 @@ static void writers_given(WriterTurns & t, const std::string & text)
 		from = end;
 	}
 	t.given = t.clock.line;
-	t.turns.assign(1, { t.ace(), "", 0, t.given + 1, t.given });
+	t.turns.assign(1, { t.turns.back().ace, "", 0, t.given + 1, t.given });
+}
+
+// What ACE wrote for a block of the Ins voice, made to hold `bars` bars, as the Vocal block above it does: its lines
+// of music up to there, a line that goes on further cut at the bar line, and rests for what is missing. Text that
+// is right comes back as it is.
+static std::string ins_block(const std::string & text, int bars, const Meter & meter)
+{
+	std::string out;
+	int         have = 0;
+	for (size_t from = 0; from < text.size() && have < bars;)
+	{
+		const size_t end  = std::min(text.find('\n', from), text.size());
+		std::string  line = text.substr(from, end - from);
+		from = end + 1;
+		if (line.find_first_not_of(" \t\r") == std::string::npos)
+		{
+			continue;
+		}
+		if (!is_body_line(line))
+		{
+			break;
+		}
+		// Back from its last bar line until it fits; a bar without its line is not whole.
+		size_t cut = line.rfind('|');
+		while (cut != std::string::npos && have + count_bars(line.substr(0, cut + 1), meter).bars > bars)
+		{
+			cut = cut == 0 ? std::string::npos : line.rfind('|', cut - 1);
+		}
+		if (cut == std::string::npos)
+		{
+			break;
+		}
+		line  = line.substr(0, cut + 1);
+		have += count_bars(line, meter).bars;
+		out  += line + "\n";
+	}
+	if (have == bars)
+	{
+		// As it stands when nothing but blank lines went.
+		const size_t last = text.find_last_not_of(" \t\r\n");
+		const bool   same = last != std::string::npos && text.compare(0, last + 1, out, 0, out.size() - 1) == 0 && text.back() == '\n';
+		return same ? text : out;
+	}
+	return out + (bars - have == 1 ? std::string("Z|\n") : strf("Z%d|\n", bars - have));
 }
 
 // The turn that has just begun is not taken: the writer before goes on, YuE2 when
@@ -3326,6 +3399,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		{
 			cast.push_back({ { "phase", pen ? "score" : "semantic" }, { "section", key.name }, { "writer", key.ace ? "ace" : "yue2" },
 			                 { "reached", key.met > 0 }, { "sections", key.met } });
+			if (key.ins)
+			{
+				cast.back()["ins"] = "ace";
+			}
 			if (!key.why.empty())
 			{
 				cast.back()["note"] = key.why;
@@ -3338,6 +3415,10 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		entries.push_back({ { "section", e.section.empty() ? json(nullptr) : json(e.section) }, { "nth", e.nth },
 		                    { "score", t.turns.empty() ? json(nullptr) : json(e.ace ? "ace" : "yue2") }, { "reached", e.found },
 		                    { "line", e.found ? json(e.line) : json(nullptr) } });
+		if (e.ins)
+		{
+			entries.back()["ins"] = "ace";
+		}
 		if (!codes.empty())
 		{
 			entries.back()["semantic"] = e.codes ? "ace" : "yue2";
@@ -3367,8 +3448,16 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		                  { "section", w.section.empty() ? json(nullptr) : json(w.section) },
 		                  { "nth", w.section.empty() ? json(nullptr) : json(w.nth) },
 		                  { "first_line", w.first }, { "last_line", w.last } });
+		if (w.ins)
+		{
+			turns.back()["ins"] = "ace";
+		}
 	}
 	json out = { { "entries", entries }, { "turns", turns } };
+	if (t.blocks > 0)
+	{
+		out["ins_blocks"] = { { "written", t.blocks }, { "with_notes", t.played }, { "mended", t.mended } };
+	}
 	if (t.given > 0)
 	{
 		out["given_lines"] = t.given;
@@ -4373,8 +4462,10 @@ static std::string parse_cast(const json & v, WriterCast & out)
 				key.ace  = value["by"] == "ace";
 			} else if (writer(value)) {
 				key.ace = value == "ace";
+			} else if (pen && value == json{ { "vocal", "yue2" }, { "ins", "ace" } }) {
+				key.ins = true;
 			} else {
-				return where + (pen ? " must be \"yue2\" or \"ace\""
+				return where + (pen ? " must be \"yue2\" or \"ace\", or { \"vocal\": \"yue2\", \"ins\": \"ace\" }"
 				                    : " must be \"yue2\", \"ace\" or { \"by\": ..., \"lead_frames\": ... }");
 			}
 			(pen ? out.score : out.semantic).push_back(key);
@@ -4483,7 +4574,7 @@ static std::string parse_writers(const json & v, std::vector<WriterEntry> & out)
 // Whether ACE has a turn to hope for: at the codes, and at anything.
 static bool cast_ace(const std::vector<CastKey> & keys)
 {
-	return std::any_of(keys.begin(), keys.end(), [](const CastKey & key) { return key.ace; });
+	return std::any_of(keys.begin(), keys.end(), [](const CastKey & key) { return key.ace || key.ins; });
 }
 static bool codes_want_ace(const Request & r)
 {
@@ -5956,6 +6047,7 @@ struct Runner
 	void        continue_writers(Seq & q);
 	std::vector<llama_token> score_tokens(const Seq & q) const;
 	std::string ace_write_turn(Seq & q);
+	std::string ace_write_ins(Seq & q);
 	void        ace_free(JobState & js);
 	void        ace_done(JobState & js);
 	std::string ace_begin(JobState & js, const std::string & opening);
@@ -8062,7 +8154,7 @@ static const int ACE_ROOM = 128;
 // One song at a time, so nothing waits for this.
 void Runner::ace_turn(Seq & q)
 {
-	const std::string err = ace_write_turn(q);
+	const std::string err = (*states)[q.job].writers.ins ? ace_write_ins(q) : ace_write_turn(q);
 	if (!err.empty())
 	{
 		fail_job(q, "ACE's turn at the score: " + err);
@@ -8280,6 +8372,127 @@ std::string Runner::ace_write_turn(Seq & q)
 		        js.tag.c_str(), js.writers.clock.line + 1);
 		writers_yield(js.writers);
 	}
+	feed_tokens(q, unfed, (size_t) q.pos + unfed.size(), "ACE's part of the score");
+	draw(q);
+	return "";
+}
+
+// The longest line of music ACE is let write in a block, in characters: some 40 bars.
+static const size_t INS_MOST = 2048;
+
+// SPEC_ACE §3a. A block of the Ins voice under a Vocal block of YuE2's, in a section where that voice is ACE's: YuE2 has
+// just written `V: Ins`. ACE writes until it has as many bars, and YuE2 goes on. What it writes is held to that.
+// "" or the error, which leaves the song where it cannot go on.
+std::string Runner::ace_write_ins(Seq & q)
+{
+	JobState &               js     = (*states)[q.job];
+	const double             t0     = now_seconds();
+	const std::string        before = detokenize(vocab, q.history);
+	const int                bars   = js.writers.ahead;
+	std::vector<llama_token> unfed  = q.pos == 0 ? score_tokens(q) : std::vector<llama_token>(1, q.next);
+
+	// From here on YuE2 writes both voices: the slot and the pending token are as they were.
+	auto refuse = [&](const char * why)
+	{
+		status_clear();
+		fprintf(stderr, "%swarning: \"writers\": ACE Music writes no more of the Ins voice, YuE2 does from line %d on: %s\n",
+		        js.tag.c_str(), js.writers.clock.line + 1, why);
+		js.writers.ins  = false;
+		js.writers.over = true;
+		if (q.pos == 0)
+		{
+			feed(q, unfed, unfed.size(), "abc");
+		}
+	};
+	if (js.ace_over)
+	{
+		refuse("it had no room left for the score");
+		return "";
+	}
+	if (s_abc.max_tokens - (int) q.history.size() < ACE_ROOM)
+	{
+		refuse("too little room is left under the score's token limit");
+		return "";
+	}
+	std::string err = ace_begin(js, before);
+	if (!err.empty())
+	{
+		return err;
+	}
+	const std::string has = ace_text(*ace);
+	if (before.compare(0, has.size(), has) != 0)
+	{
+		return "the score it holds is not the beginning of the song's";
+	}
+	const std::string lacks = before.substr(has.size());
+	if (ace_room(*ace, lacks) < ACE_ROOM)
+	{
+		js.ace_over = true;
+		if (!codes_want_ace(js.req)) { ace_free(js); }
+		refuse("the score so far leaves it no room");
+		return "";
+	}
+	err = ace_append(*ace, lacks);
+	err = err.empty() ? ace_save(*ace) : err;
+	if (!err.empty())
+	{
+		return err;
+	}
+
+	WriterTurns watch = js.writers;
+	size_t      seen  = before.size();
+	AceStop     why   = ACE_CLOSED;
+	err = ace_write(*ace, [&](const std::string & score)
+	{
+		const std::string piece = score.substr(seen);
+		seen = score.size();
+		writers_read(watch, piece);
+		return !watch.ins || seen - before.size() > INS_MOST;
+	}, why);
+	if (!err.empty())
+	{
+		return err;
+	}
+	const std::string written = ace_text(*ace).substr(before.size());
+	std::string       part    = ins_block(written, bars, js.writers.clock.meter);
+	std::vector<llama_token> ids = tokenize(vocab, part, "ACE's part of the score");
+	if ((int) (q.history.size() + ids.size()) >= s_abc.max_tokens)
+	{
+		part = ins_block("", bars, js.writers.clock.meter);
+		ids  = tokenize(vocab, part, "ACE's part of the score");
+	}
+	if (why != ACE_PAUSED || part != written)
+	{
+		// ACE goes back to where it began the block and reads the mended one.
+		err = ace_restore(*ace);
+		err = err.empty() ? ace_append(*ace, part) : err;
+		if (!err.empty())
+		{
+			return err;
+		}
+		js.writers.mended++;
+	}
+	writers_read(js.writers, part);
+	if (js.writers.ins || js.writers.ahead != 0)
+	{
+		return strf("a block of the Ins voice has not the %d bars of Vocal's", bars);
+	}
+	js.writers.blocks++;
+	js.writers.played += vocal_bars("V: Ins\n" + part, "Ins").unsung < bars;
+	js.ace_seconds    += now_seconds() - t0;
+
+	q.history.insert(q.history.end(), ids.begin(), ids.end());
+	if (detokenize(vocab, q.history) != before + part)
+	{
+		return "its lines do not survive YuE2's tokenizer";
+	}
+	q.step        += (int) ids.size();
+	js.ace_tokens += (int) ids.size();
+	for (size_t i = 0; i < ids.size() && !js.sections.empty(); i++)
+	{
+		sections_token(q, ids[i], false);      // no label among them: nothing to cut
+	}
+	unfed.insert(unfed.end(), ids.begin(), ids.end());
 	feed_tokens(q, unfed, (size_t) q.pos + unfed.size(), "ACE's part of the score");
 	draw(q);
 	return "";
@@ -8620,6 +8833,12 @@ void Runner::ace_done(JobState & js)
 			                                         : strf("%% %s %d", e.section.c_str(), e.nth).c_str(),
 			        e.why.empty() ? "" : ("; " + e.why).c_str());
 		}
+	}
+	if (js.writers.blocks > 0)
+	{
+		status_clear();
+		printf("%sabc: ACE Music wrote %d blocks of the Ins voice, %d of them with notes, %d mended to the bars of Vocal\n",
+		       js.tag.c_str(), js.writers.blocks, js.writers.played, js.writers.mended);
 	}
 	const VocalBars vocal = vocal_bars(js.abc_text);
 	if (vocal.unsung == vocal.bars && has_words(js.req.lyrics))

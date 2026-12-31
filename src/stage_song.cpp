@@ -174,7 +174,7 @@ void phase_tags(const std::string & dir, int frames, flac::Tags & tags)
 		score = writers.contains("given_lines") ? "opening given with the request" : "";
 		for (const json & turn : turns)
 		{
-			score += (score.empty() ? "" : "; ") + who(turn) + from(turn);
+			score += (score.empty() ? "" : "; ") + who(turn) + (turn.contains("ins") ? " with ACE Music's instruments" : "") + from(turn);
 		}
 	} else if (request.is_object() && request.value("cot", json()) == "off") {
 		score = "none";

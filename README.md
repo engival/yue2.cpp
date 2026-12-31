@@ -1164,6 +1164,9 @@ ACE opens the score and YuE2 writes the rest; YuE2 plays the opening, ACE every 
   next section). The order of the keys means nothing. A phase you leave out is YuE2's.
 - Whoever has `intro` (else `*`) begins the score, header included, whatever its first section turns out to be. The
   first codes are the first section's.
+- In `score` a value can be `{ "vocal": "yue2", "ins": "ace" }`: YuE2 writes the melody that is sung, and the chords, and ACE answers with the
+  instruments' line under every few bars. With `"intro": "ace"` the opening, chords and all, is ACE's:
+  `"score": { "intro": "ace", "*": { "vocal": "yue2", "ins": "ace" } }`. `ins_blocks` in `writers.json` says how many blocks ACE wrote.
 - In `semantic` a value can be `{ "by": "ace", "lead_frames": 0 }`. It has no effect on the song's first section, nor on one whose
   neighbour before it has the same player: nothing changes hands there. For a `frame`, use the list.
 - **Where the codes change hands** is measured as with the list, but each section is expected as far ahead of its bar as the one

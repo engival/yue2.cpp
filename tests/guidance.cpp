@@ -795,6 +795,10 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"writers\": {\"score\": {\"\": \"ace\"}}", "a key is a label name", "a key of no name" },
 	{ "\"writers\": {\"score\": {\"verse\": \"suno\"}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a cast's third writer" },
 	{ "\"writers\": {\"score\": {\"verse\": {\"by\": \"ace\"}}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a score's lead" },
+	{ "\"writers\": {\"score\": {\"intro\": \"ace\", \"*\": {\"vocal\": \"yue2\", \"ins\": \"ace\"}}}", nullptr, "a split by voice" },
+	{ "\"writers\": {\"score\": {\"*\": {\"vocal\": \"ace\", \"ins\": \"yue2\"}}}", "or { \"vocal\": \"yue2\", \"ins\": \"ace\" }", "the split the other way" },
+	{ "\"writers\": {\"score\": {\"*\": {\"ins\": \"ace\"}}}", "or { \"vocal\": \"yue2\", \"ins\": \"ace\" }", "half a split" },
+	{ "\"writers\": {\"semantic\": {\"*\": {\"vocal\": \"yue2\", \"ins\": \"ace\"}}}", "unknown key", "a split of the codes" },
 	{ "\"writers\": {\"semantic\": {\"verse\": {\"lead_frames\": 9}}}", "\"by\" must be", "a lead of nobody's" },
 	{ "\"writers\": {\"semantic\": {\"verse\": {\"by\": \"ace\", \"lead_frames\": 251}}}", "\"lead_frames\" must be an integer in [0, 250]", "a cast's lead" },
 	{ "\"writers\": {\"semantic\": {\"verse\": {\"by\": \"ace\", \"frame\": 251}}}", "unknown key \"frame\" (by, lead_frames)", "a cast's frame" },
@@ -1287,6 +1291,52 @@ void run_cast()
 		check(pens == c.score_turns, strf("cast(%s): score", c.name).c_str(), pens, c.score_turns);
 		check(plays == c.code_turns, strf("cast(%s): codes", c.name).c_str(), plays, c.code_turns);
 		check(notes == c.notes, strf("cast(%s): notes", c.name).c_str(), notes, c.notes);
+	}
+
+	// The Ins voice apart: ACE has its blocks from `V: Ins` until they have Vocal's bars, but not the header's
+	// voices, nor a block of another writer's section, nor one when it has no room.
+	{
+		const std::string voices = head + "V: Vocal clef=treble\nV: Ins clef=treble\n";
+		const std::string tail   = "% intro\nV: Vocal\nZ2|\nV: Ins\nc4|c4|\n% verse\nV: Vocal\nc4|[M:3/4]c3|\nc3|\nV: Ins\n\nZ2|\nc3|\n"
+			"V: Vocal\nc3|\nV: Ins\nZ|\n% bridge\nV: Vocal\nc3|\nV: Ins\nZ|\n";
+		const std::string cast   = "{\"score\": {\"intro\": \"ace\", \"bridge\": \"yue2\", \"*\": {\"vocal\": \"yue2\", \"ins\": \"ace\"}}}";
+		for (const bool over : { false, true })
+		{
+			WriterTurns t = writers_start({}, cast_of(cast.c_str()));
+			t.over = over;
+			std::string pens;
+			const std::string score = voices + tail;
+			for (size_t from = 0; from < score.size();)
+			{
+				const size_t next   = score.find('\n', from) + 1;
+				const bool   before = t.ace();
+				const bool   change = writers_read(t, score.substr(from, next - from));
+				check(change == (before != t.ace()), "split: change", "", "");
+				pens += t.ace() ? 'A' : 'y';
+				from  = next;
+			}
+			const std::string want = over ? "AAAAAAAAAAAAyyyyyyyyyyyyyyyyyyyyy" : "AAAAAAAAAAAAyyyyAAAyyyAyyyyyyyyyy";
+			check(pens.substr(0, want.size()) == want.substr(0, pens.size()), over ? "split: no room" : "split: whose line is next", pens, want);
+			check(t.ahead == 0 && t.turns.size() == 2 && t.turns[1].ins == !over, "split: turns", "", "");
+		}
+		Meter three;
+		three.m_num = 3;
+		const struct { const char * text; int bars; const char * out; const char * name; } blocks[] = {
+			{ "c4|\"A|b\"d4|\n", 2, "c4|\"A|b\"d4|\n", "as it should be" },
+			{ "Z4|\n\n", 4, "Z4|\n\n", "a blank line stays" },
+			{ "Z2|\nc4|d4|\n", 4, "Z2|\nc4|d4|\n", "two lines" },
+			{ "c4|d4|e4|f4|\n", 2, "c4|d4|\n", "too long" },
+			{ "c4|Z4|\n", 3, "c4|\nZ2|\n", "a rest too long" },
+			{ "c4|\nV: Vocal\n", 2, "c4|\nZ|\n", "the next voice too early" },
+			{ "c4|d4", 2, "c4|\nZ|\n", "a bar that is not whole" },
+			{ "% verse\n", 4, "Z4|\n", "a label" },
+			{ "", 1, "Z|\n", "nothing" },
+		};
+		for (const auto & b : blocks)
+		{
+			const std::string out = ins_block(b.text, b.bars, three);
+			check(out == b.out, strf("ins_block(%s)", b.name).c_str(), out, b.out);
+		}
 	}
 
 	// What decided on something, for writers.json; and ACE that does not write its start or a section.
