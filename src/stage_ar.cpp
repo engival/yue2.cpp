@@ -1746,7 +1746,7 @@ struct WriterTurn
 	int         nth;
 	int         first;            // lines of the score
 	int         last;
-	bool        ins = false;      // YuE2's, with blocks of ACE's in the Ins voice
+	int         ins = 0;          // of YuE2's lines: the blocks of the Ins voice in them that ACE wrote
 };
 
 struct WriterTurns
@@ -1764,6 +1764,8 @@ struct WriterTurns
 	bool over   = false;                   // ACE has no room left: YuE2 writes both voices
 	bool ins    = false;                   // ACE is to write a block, `ahead` bars
 	int  ahead  = 0;                       // bars Vocal is ahead of Ins
+	int  stray  = 0;                       // bars YuE2 wrote into Ins behind a block of ACE's that was whole
+	int  from   = 0;                       // the line YuE2 writes both voices from, with `over`
 	int  blocks = 0;                       // that ACE wrote,
 	int  played = 0;                       // of them with a note,
 	int  mended = 0;                       // and those cut or filled up to the bars of Vocal
@@ -1809,6 +1811,12 @@ static WriterTurns writers_start(const std::vector<WriterEntry> & entries, const
 	return t;
 }
 
+// A change of the meter or the key inside a score: a line of its own in either voice, before the music it is for.
+static bool meter_or_key(const std::string & line)
+{
+	return line.compare(0, 2, "M:") == 0 || line.compare(0, 2, "K:") == 0;
+}
+
 // Reads what the writer in turn wrote next, and returns true when a section line
 // in it gives the score to the other one. The line itself, and blank lines the same
 // token brought, are still its own. No token of either vocabulary goes on past a
@@ -1840,10 +1848,13 @@ static bool writers_read(WriterTurns & t, const std::string & text)
 		}
 		if (t.ins)
 		{
-			t.ins = t.ahead > 0 && (body || t.line.find_first_not_of(" \t\r") == std::string::npos);
+			t.ins = t.ahead > 0 && (body || meter_or_key(t.line) || t.line.find_first_not_of(" \t\r") == std::string::npos);
 		} else if (t.split && !t.over && !body && !t.clock.vocal && t.ahead > 0 && t.line.compare(0, 2, "V:") == 0) {
 			t.ins = true;
-			t.turns.back().ins = true;
+		} else if (t.clock.vocal && t.ahead < 0 && t.line.compare(0, 2, "V:") == 0) {
+			// Every block is counted for itself: bars too many in the last one are not owed by the next.
+			t.stray += t.split && !t.over ? -t.ahead : 0;
+			t.ahead  = 0;
 		}
 		t.line.clear();
 		WriterTurn & turn = t.turns.back();
@@ -1927,8 +1938,8 @@ static void writers_given(WriterTurns & t, const std::string & text)
 }
 
 // What ACE wrote for a block of the Ins voice, made to hold `bars` bars, as the Vocal block above it does: its lines
-// of music up to there, a line that goes on further cut at the bar line, and rests for what is missing. Text that
-// is right comes back as it is.
+// of music up to there, a line that goes on further cut at the bar line, and rests for what is missing. No blank
+// lines: behind one YuE2 takes the block for unfinished and writes more of it.
 static std::string ins_block(const std::string & text, int bars, const Meter & meter)
 {
 	std::string out;
@@ -1946,6 +1957,12 @@ static std::string ins_block(const std::string & text, int bars, const Meter & m
 		{
 			break;
 		}
+		// A line that has ended without its last bar line.
+		const size_t tail = line.rfind('|');
+		if (end < text.size() && line.find_first_not_of(" \t\r]:", tail == std::string::npos ? 0 : tail + 1) != std::string::npos)
+		{
+			line += "|";
+		}
 		// Back from its last bar line until it fits; a bar without its line is not whole.
 		size_t cut = line.rfind('|');
 		while (cut != std::string::npos && have + count_bars(line.substr(0, cut + 1), meter).bars > bars)
@@ -1960,14 +1977,43 @@ static std::string ins_block(const std::string & text, int bars, const Meter & m
 		have += count_bars(line, meter).bars;
 		out  += line + "\n";
 	}
-	if (have == bars)
+	if (have < bars)
 	{
-		// As it stands when nothing but blank lines went.
-		const size_t last = text.find_last_not_of(" \t\r\n");
-		const bool   same = last != std::string::npos && text.compare(0, last + 1, out, 0, out.size() - 1) == 0 && text.back() == '\n';
-		return same ? text : out;
+		out += bars - have == 1 ? std::string("Z|\n") : strf("Z%d|\n", bars - have);
 	}
-	return out + (bars - have == 1 ? std::string("Z|\n") : strf("Z%d|\n", bars - have));
+	return out;
+}
+
+// The changes of meter and key that the last Vocal block of `score` begins with. The Ins block has the same ones:
+// they are written for ACE, which could choose others.
+static std::string block_fields(const std::string & score)
+{
+	std::string  out;
+	const size_t voice = score.rfind("\nV: Vocal");
+	size_t       from  = voice == std::string::npos ? voice : score.find('\n', voice + 1);
+	while (from != std::string::npos && from + 1 < score.size())
+	{
+		const size_t      end  = std::min(score.find('\n', from + 1), score.size());
+		const std::string line = score.substr(from + 1, end - from - 1);
+		if (!meter_or_key(line))
+		{
+			break;
+		}
+		out  += line + "\n";
+		from  = end;
+	}
+	return out;
+}
+
+// `text` without its blank lines.
+static std::string drop_blank(const std::string & text)
+{
+	std::string out;
+	for (const char c : text)
+	{
+		if (c != '\n' || (!out.empty() && out.back() != '\n')) { out += c; }
+	}
+	return out;
 }
 
 // The turn that has just begun is not taken: the writer before goes on, YuE2 when
@@ -3448,15 +3494,19 @@ static json json_writers(const WriterTurns & t, const std::vector<CodeTurn> & co
 		                  { "section", w.section.empty() ? json(nullptr) : json(w.section) },
 		                  { "nth", w.section.empty() ? json(nullptr) : json(w.nth) },
 		                  { "first_line", w.first }, { "last_line", w.last } });
-		if (w.ins)
+		if (w.ins > 0)
 		{
-			turns.back()["ins"] = "ace";
+			turns.back()["ins_blocks"] = w.ins;
 		}
 	}
 	json out = { { "entries", entries }, { "turns", turns } };
-	if (t.blocks > 0)
+	if (t.blocks > 0 || t.over)
 	{
 		out["ins_blocks"] = { { "written", t.blocks }, { "with_notes", t.played }, { "mended", t.mended } };
+		if (t.over)
+		{
+			out["ins_blocks"]["yue2_from_line"] = t.from;
+		}
 	}
 	if (t.given > 0)
 	{
@@ -8399,6 +8449,8 @@ std::string Runner::ace_write_ins(Seq & q)
 		        js.tag.c_str(), js.writers.clock.line + 1, why);
 		js.writers.ins  = false;
 		js.writers.over = true;
+		js.writers.from = js.writers.clock.line + 1;
+		js.ace_seconds += now_seconds() - t0;
 		if (q.pos == 0)
 		{
 			feed(q, unfed, unfed.size(), "abc");
@@ -8424,7 +8476,9 @@ std::string Runner::ace_write_ins(Seq & q)
 	{
 		return "the score it holds is not the beginning of the song's";
 	}
-	const std::string lacks = before.substr(has.size());
+	const std::string fields = block_fields(before);
+	const std::string lacks  = before.substr(has.size()) + fields;
+	const size_t      begin  = before.size() + fields.size();
 	if (ace_room(*ace, lacks) < ACE_ROOM)
 	{
 		js.ace_over = true;
@@ -8433,44 +8487,54 @@ std::string Runner::ace_write_ins(Seq & q)
 		return "";
 	}
 	err = ace_append(*ace, lacks);
-	err = err.empty() ? ace_save(*ace) : err;
 	if (!err.empty())
 	{
 		return err;
 	}
+	err = ace_save(*ace);
+	if (!err.empty())
+	{
+		// No memory for the copy, which the check before the song does not count. ACE has read more than the song has.
+		js.ace_over = true;
+		if (!codes_want_ace(js.req)) { ace_free(js); }
+		refuse(err.c_str());
+		return "";
+	}
 
 	WriterTurns watch = js.writers;
-	size_t      seen  = before.size();
+	size_t      seen  = begin;
 	AceStop     why   = ACE_CLOSED;
 	err = ace_write(*ace, [&](const std::string & score)
 	{
 		const std::string piece = score.substr(seen);
 		seen = score.size();
 		writers_read(watch, piece);
-		return !watch.ins || seen - before.size() > INS_MOST;
+		return !watch.ins || seen - begin > INS_MOST;
 	}, why);
 	if (!err.empty())
 	{
 		return err;
 	}
-	const std::string written = ace_text(*ace).substr(before.size());
-	std::string       part    = ins_block(written, bars, js.writers.clock.meter);
+	const std::string written = ace_text(*ace).substr(begin);
+	std::string       block   = ins_block(written, bars, js.writers.clock.meter);
+	std::string       part    = fields + block;
 	std::vector<llama_token> ids = tokenize(vocab, part, "ACE's part of the score");
 	if ((int) (q.history.size() + ids.size()) >= s_abc.max_tokens)
 	{
-		part = ins_block("", bars, js.writers.clock.meter);
-		ids  = tokenize(vocab, part, "ACE's part of the score");
+		block = ins_block("", bars, js.writers.clock.meter);
+		part  = fields + block;
+		ids   = tokenize(vocab, part, "ACE's part of the score");
 	}
-	if (why != ACE_PAUSED || part != written)
+	if (why != ACE_PAUSED || block != written)
 	{
 		// ACE goes back to where it began the block and reads the mended one.
 		err = ace_restore(*ace);
-		err = err.empty() ? ace_append(*ace, part) : err;
+		err = err.empty() ? ace_append(*ace, block) : err;
 		if (!err.empty())
 		{
 			return err;
 		}
-		js.writers.mended++;
+		js.writers.mended += block != drop_blank(written);
 	}
 	writers_read(js.writers, part);
 	if (js.writers.ins || js.writers.ahead != 0)
@@ -8478,6 +8542,7 @@ std::string Runner::ace_write_ins(Seq & q)
 		return strf("a block of the Ins voice has not the %d bars of Vocal's", bars);
 	}
 	js.writers.blocks++;
+	js.writers.turns.back().ins++;
 	js.writers.played += vocal_bars("V: Ins\n" + part, "Ins").unsung < bars;
 	js.ace_seconds    += now_seconds() - t0;
 
@@ -8839,6 +8904,11 @@ void Runner::ace_done(JobState & js)
 		status_clear();
 		printf("%sabc: ACE Music wrote %d blocks of the Ins voice, %d of them with notes, %d mended to the bars of Vocal\n",
 		       js.tag.c_str(), js.writers.blocks, js.writers.played, js.writers.mended);
+	}
+	const int stray = js.writers.stray + (js.writers.split && !js.writers.over ? std::max(0, -js.writers.ahead) : 0);
+	if (stray > 0)
+	{
+		fprintf(stderr, "%swarning: \"writers\": YuE2 wrote %d bars more into the Ins voice behind ACE Music's blocks\n", js.tag.c_str(), stray);
 	}
 	const VocalBars vocal = vocal_bars(js.abc_text);
 	if (vocal.unsung == vocal.bars && has_words(js.req.lyrics))

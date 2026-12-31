@@ -10,6 +10,8 @@
 #	- YuE2's codes are its own alone up to the first handover, and a "frame" is obeyed;
 #	- ACE plays the opening: YuE2 comes in lead_frames before the place where the cursor finds its section;
 #	- a cast by section name is the list of entries that says the same;
+#	- a cast split by voice: ACE has every block of the Ins voice, one for each of Vocal's and with as many bars, at a change
+#	  of meter too, and YuE2 has all of them once ACE is out of room;
 #	- one given score, two casts: the codes are the same up to the first turn that only one
 #	  writers.json has (writer and first frame), from the first frame on if they open with different writers, and every section is played by whom the cast names, in order;
 #	- "semantic_keep" and a cast: ACE behind codes it was given plays what it played there, and the section they end in goes on;
@@ -19,7 +21,7 @@
 #	- the cursor has placed ACE's turn and ACE has no room: YuE2 plays on as from a fresh prefill
 #	  of the song so far (both greedy, as the frames that were cut have spent random draws).
 #
-# Thirty-two runs, about eight minutes on a desktop card. Exit 0 = every case held.
+# Thirty-six runs, about ten minutes on a desktop card. Exit 0 = every case held.
 import argparse, json, os, re, subprocess, sys, tempfile
 
 STYLE = "slow waltz, upright bass, brushed drums, a low female voice"
@@ -84,6 +86,7 @@ def main():
 	p.add_argument("--ace", required=True)
 	p.add_argument("--gpu", default="0")
 	p.add_argument("--cpu", action="store_true")
+	p.add_argument("--part", choices=("turns", "split"), help="only the cast split by voice, or all but that; two cards can share the test")
 	p.add_argument("--keep", help="write the requests and scores here instead of a temporary directory")
 	a = p.parse_args()
 	temp = None if a.keep else tempfile.TemporaryDirectory(prefix="ace_turns.")
@@ -135,6 +138,43 @@ def main():
 		return min(one ^ other)[0]
 
 	yue2 = run("yue2")
+	if a.part != "turns":
+		# Split by voice. A block is what stands under one V: line: the fields it begins with, its bars and its lines.
+		def blocks(lines):
+			rows = []
+			for line in lines:
+				if line.startswith("V:"):
+					rows.append({"voice": line[2:].split()[0], "fields": [], "bars": 0, "bad": False})
+				elif rows and not line.startswith("%"):
+					rows[-1]["fields"] += [line] if re.match(r"[MK]:", line) else []
+					rows[-1]["bars"] += bars(line) if "|" in line else 0
+					rows[-1]["bad"] |= not line.strip() or not re.search(r"^[MK]:|[A-Ga-gzZ]", line)
+			return rows
+
+		both = {"vocal": "yue2", "ins": "ace"}
+		text = "\n".join(score(yue2))
+		start = text[:text.index("\n% ") + 1]
+		meter = start + "% intro\nV: Vocal\nZ2|\nV: Ins\nZ2|\n% verse\nV: Vocal\nM:6/8\nZ2|\nV: Ins\n"
+		for name, cast, env, more in (("split", {"intro": "ace", "*": both}, None, None), ("split_all", {"*": both}, None, None),
+				("split_meter", {"*": both}, None, {"abc_template": meter + "%%yue2-continue\n"}), ("split_no_room", {"*": both}, {"YUE2_TEST_ACE_LIMIT": "900"}, None)):
+			out = run(name, {"score": cast}, env=env, more=more)
+			lines = score(out)
+			rows = blocks(lines[next(i for i, line in enumerate(lines) if line.startswith("% ")):-1])
+			pairs = list(zip(rows[::2], rows[1::2]))
+			odd = [k for k, (v, i) in enumerate(pairs) if v["voice"] != "Vocal" or i["voice"] != "Ins" or v["bars"] != i["bars"] or v["fields"] != i["fields"] or i["bad"]]
+			w = json.loads(read(out, "writers.json"))
+			done = w.get("ins_blocks", {})
+			check(len(rows) % 2 == 0 and pairs and not odd, "%s: %d blocks, Ins as Vocal in each %s" % (name, len(pairs), odd or ""))
+			check(done.get("written") == sum(t.get("ins_blocks", 0) for t in w["turns"]) and ("yue2_from_line" in done) == (name == "split_no_room"),
+				"%s: %s" % (name, done))
+			if name == "split_all":
+				check(done["written"] == len(pairs), "split_all: every block is ACE's")
+			if name == "split_meter":
+				check(pairs[1][1]["fields"] == ["M:6/8"], "split_meter: ACE's first block has the new meter")
+	if a.part == "split":
+		print("%s: %d failures" % ("FAIL" if failures else "PASS", failures))
+		return failures != 0
+
 	ace = run("ace", alone=True)
 
 	every = run("every_yue2", [{"score": "yue2"}, {"section": "chorus", "score": "yue2"}])

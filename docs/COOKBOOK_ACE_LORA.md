@@ -52,6 +52,16 @@ build/yue2 ace-score --request song.json --artifacts out/score --ace-lora build/
 It also goes with [an intro you keep](COOKBOOK_KEEP_INTRO.md): add the flag and the `ace.caption` to a request whose opening
 ends in `%%ace-continue`.
 
+To give ACE and the LoRA the instruments and leave the song to YuE2, change the cast. Here ACE writes the intro and, after it, the instruments'
+line; YuE2 writes the sung melody and the chords:
+
+```json
+"writers": { "score": { "intro": "ace", "*": { "vocal": "yue2", "ins": "ace" } } }
+```
+
+A score has notes for the instruments only where nobody sings, so that line is the answers between the sung lines, the interludes and the
+ending, and many of its blocks are rests: `ins_blocks` in `out/song/writers.json` counts them. For the intro alone: `{ "intro": "ace", "*": "yue2" }`.
+
 ## 3. Strength and caption
 
 At full strength (1, the default) the LoRA can write a score that nobody sings in: bars of rests, no note for any line. What we

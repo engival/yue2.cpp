@@ -170,11 +170,19 @@ bars in every block (31214 blocks looked at, no exception). So:
 
 - YuE2 writes the labels, the `V:` lines, the Vocal blocks with the chord names in them, and decides when the score ends. After a `V: Ins` line that
   leaves Vocal ahead, ACE is fed what it has not read and writes until Ins has caught up, at a line end. Then YuE2 goes on.
+- The two voices take turns: `Ins` has notes where nobody sings (in 1685 scores of YuE2's and 279 with ACE's part in them, only in ones edited by hand
+  does an instrument's note begin while the voice sounds). So ACE's blocks are the answers between the lines, interludes and the ending,
+  and many are only rests.
 - ACE's block is held to Vocal's bars: too long is cut at the bar line, too short, or broken off by another line or the end of the score, is
   filled up with rests. ACE's state is copied before every block; for a mended one it goes back and reads that.
+- A change of meter or key (`M:9/8`) is a line of its own under both `V:` lines. ACE's block gets
+  Vocal's before ACE writes, which left to itself wrote `M:2/8` under `M:2/4`.
+- Blank lines go: behind one YuE2 wrote the block on, in 6 cases of 7. Should it still write bars too many, a warning says so, and the next
+  block is counted for itself.
 - The chords, written into Vocal, are YuE2's. An intro is mostly its chords and its Ins line, so `"intro": "ace"` beside `"*"` split is the usual cast.
-- The blocks are no turns in `writers.json`: the turn has `"ins": "ace"`, and `ins_blocks` counts them.
-- The other way round, and a list of entries, are request errors. Without room for a block YuE2 writes both voices from there, with a warning.
+- The blocks are no turns in `writers.json`: a turn's `ins_blocks` says how many are in it, and the `ins_blocks` beside the turns counts them all.
+- The other way round, and a list of entries, are request errors. Without room for a block, or memory for the copy, YuE2 writes both voices from
+  `yue2_from_line` on, with a warning.
 
 ## 4. ACE in the semantic phase
 

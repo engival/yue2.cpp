@@ -675,7 +675,8 @@ request names, plus the words that are sung:
 - Only in a song put together from parts (`writers`, `handover`, `semantic_keep`), one tag per phase:
   `YUE2_SCORE`, who wrote the score, and `YUE2_SEMANTIC`, who performed it (the semantic tokens), and when.
   The sound itself is always rendered by YuE2's NAR and VAE. ACE Music wrote the intro, YuE2 plays and sings everything:
-  `YUE2_SCORE=ACE Music; YuE2 (from verse 1)`, `YUE2_SEMANTIC=0:00.00-4:18.20 YuE2`.
+  `YUE2_SCORE=ACE Music; YuE2 (from verse 1)`, `YUE2_SEMANTIC=0:00.00-4:18.20 YuE2`. With the instruments' line by ACE as well:
+  `YuE2 with 21 blocks of instruments by ACE Music (from verse 1)`.
 - Never written: the style, the seed (it repeats a song only on the same card,
   build and batch shape — `semantic.npy` is the durable record), `id`, paths.
 - `--no-tags` writes none: the file as earlier versions made it. The standalone
@@ -1164,9 +1165,14 @@ ACE opens the score and YuE2 writes the rest; YuE2 plays the opening, ACE every 
   next section). The order of the keys means nothing. A phase you leave out is YuE2's.
 - Whoever has `intro` (else `*`) begins the score, header included, whatever its first section turns out to be. The
   first codes are the first section's.
-- In `score` a value can be `{ "vocal": "yue2", "ins": "ace" }`: YuE2 writes the melody that is sung, and the chords, and ACE answers with the
-  instruments' line under every few bars. With `"intro": "ace"` the opening, chords and all, is ACE's:
-  `"score": { "intro": "ace", "*": { "vocal": "yue2", "ins": "ace" } }`. `ins_blocks` in `writers.json` says how many blocks ACE wrote.
+- In `score` a value can be `{ "vocal": "yue2", "ins": "ace" }`: YuE2 writes the melody that is sung, and the chords, and after every few
+  bars ACE writes the instruments' line for them. With `"intro": "ace"` the opening, chords and all, is ACE's:
+  `"score": { "intro": "ace", "*": { "vocal": "yue2", "ins": "ace" } }`. A score has notes for the instruments only where nobody sings, so this
+  decides on the answers between the lines, the interludes and the ending; what is played under the singing YuE2 makes up as ever. It
+  works in a cast only, not in the list.
+- `ins_blocks` in `writers.json` tells what came of that: the blocks ACE wrote, how many of them have notes (often few: the rest are rests), and
+  how many had to be cut or filled up to the bars of the melody. In `turns` ACE's blocks lie inside YuE2's lines, and are counted there. If ACE
+  runs out of room, YuE2 writes both from `yue2_from_line` on.
 - In `semantic` a value can be `{ "by": "ace", "lead_frames": 0 }`. It has no effect on the song's first section, nor on one whose
   neighbour before it has the same player: nothing changes hands there. For a `frame`, use the list.
 - **Where the codes change hands** is measured as with the list, but each section is expected as far ahead of its bar as the one

@@ -1317,18 +1317,20 @@ void run_cast()
 			}
 			const std::string want = over ? "AAAAAAAAAAAAyyyyyyyyyyyyyyyyyyyyy" : "AAAAAAAAAAAAyyyyAAAyyyAyyyyyyyyyy";
 			check(pens.substr(0, want.size()) == want.substr(0, pens.size()), over ? "split: no room" : "split: whose line is next", pens, want);
-			check(t.ahead == 0 && t.turns.size() == 2 && t.turns[1].ins == !over, "split: turns", "", "");
+			check(t.ahead == 0 && t.turns.size() == 2 && t.stray == 0, "split: turns", "", "");
 		}
 		Meter three;
 		three.m_num = 3;
 		const struct { const char * text; int bars; const char * out; const char * name; } blocks[] = {
 			{ "c4|\"A|b\"d4|\n", 2, "c4|\"A|b\"d4|\n", "as it should be" },
-			{ "Z4|\n\n", 4, "Z4|\n\n", "a blank line stays" },
+			{ "\nZ2|\n\nZ2|\n\n\n", 4, "Z2|\nZ2|\n", "blank lines go" },
 			{ "Z2|\nc4|d4|\n", 4, "Z2|\nc4|d4|\n", "two lines" },
 			{ "c4|d4|e4|f4|\n", 2, "c4|d4|\n", "too long" },
 			{ "c4|Z4|\n", 3, "c4|\nZ2|\n", "a rest too long" },
 			{ "c4|\nV: Vocal\n", 2, "c4|\nZ|\n", "the next voice too early" },
 			{ "c4|d4", 2, "c4|\nZ|\n", "a bar that is not whole" },
+			{ "c4|d4\n", 2, "c4|d4|\n", "a last bar line left out" },
+			{ "M:9/8\ng36|\n", 1, "Z|\n", "a meter of its own" },
 			{ "% verse\n", 4, "Z4|\n", "a label" },
 			{ "", 1, "Z|\n", "nothing" },
 		};
@@ -1337,6 +1339,25 @@ void run_cast()
 			const std::string out = ins_block(b.text, b.bars, three);
 			check(out == b.out, strf("ins_block(%s)", b.name).c_str(), out, b.out);
 		}
+
+		// A new meter stands in both voices.
+		const std::string turn   = "V: Vocal\nM:9/8\nZ|\nV: Ins\n";
+		const std::string fields = block_fields(voices + "% verse\nV: Vocal\nM:3/4\nc3|\nV: Ins\nM:3/4\nZ|\n" + turn);
+		check(fields == "M:9/8\n" && block_fields(voices + "% verse\nV: Vocal\nc4|\nV: Ins\n").empty(), "split: a block's meter", fields, "M:9/8\n");
+
+		// ACE goes on behind a line of the meter, and bars too many in one block do not shorten the next.
+		WriterTurns t = writers_start({}, cast_of(cast.c_str()));
+		const std::string lines[] = { voices + "% verse\n" + turn, "M:9/8\n", "Z|\n", "Z3|\nV: Vocal\nZ4|\nV: Ins\n" };
+		const bool        ace[]   = { true, true, false, true };
+		for (size_t i = 0; i < 4; i++)
+		{
+			for (size_t from = 0; from < lines[i].size(); from = lines[i].find('\n', from) + 1)
+			{
+				writers_read(t, lines[i].substr(from, lines[i].find('\n', from) + 1 - from));
+			}
+			check(t.ins == ace[i], strf("split: block by block, %zu", i).c_str(), "", "");
+		}
+		check(t.ahead == 4 && t.stray == 3, "split: bars too many", strf("%d ahead, %d stray", t.ahead, t.stray), "4 ahead, 3 stray");
 	}
 
 	// What decided on something, for writers.json; and ACE that does not write its start or a section.
