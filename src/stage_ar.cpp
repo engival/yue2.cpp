@@ -4512,7 +4512,7 @@ static std::string parse_cast(const json & v, WriterCast & out)
 				key.ace  = value["by"] == "ace";
 			} else if (writer(value)) {
 				key.ace = value == "ace";
-			} else if (pen && value == json{ { "vocal", "yue2" }, { "ins", "ace" } }) {
+			} else if (pen && value.is_object() && value.size() == 2 && value.value("vocal", json()) == "yue2" && value.value("ins", json()) == "ace") {
 				key.ins = true;
 			} else {
 				return where + (pen ? " must be \"yue2\" or \"ace\", or { \"vocal\": \"yue2\", \"ins\": \"ace\" }"

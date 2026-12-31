@@ -796,6 +796,7 @@ const RequestCase REQUEST_CASES[] =
 	{ "\"writers\": {\"score\": {\"verse\": \"suno\"}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a cast's third writer" },
 	{ "\"writers\": {\"score\": {\"verse\": {\"by\": \"ace\"}}}", "\"score\", \"verse\" must be \"yue2\" or \"ace\"", "a score's lead" },
 	{ "\"writers\": {\"score\": {\"intro\": \"ace\", \"*\": {\"vocal\": \"yue2\", \"ins\": \"ace\"}}}", nullptr, "a split by voice" },
+	{ "\"writers\": {\"score\": {\"intro\": \"ace\", \"*\": {\"ins\": \"ace\", \"vocal\": \"yue2\"}}}", nullptr, "a split by voice, fields in the other order" },
 	{ "\"writers\": {\"score\": {\"*\": {\"vocal\": \"ace\", \"ins\": \"yue2\"}}}", "or { \"vocal\": \"yue2\", \"ins\": \"ace\" }", "the split the other way" },
 	{ "\"writers\": {\"score\": {\"*\": {\"ins\": \"ace\"}}}", "or { \"vocal\": \"yue2\", \"ins\": \"ace\" }", "half a split" },
 	{ "\"writers\": {\"semantic\": {\"*\": {\"vocal\": \"yue2\", \"ins\": \"ace\"}}}", "unknown key", "a split of the codes" },
